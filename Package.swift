@@ -1,0 +1,41 @@
+// swift-tools-version: 6.0
+// Copyright (c) 2026 ceil.dev
+// SPDX-License-Identifier: MIT
+
+import PackageDescription
+
+// The limits the package builds the portals core with. Both C targets take them: the core's own files, and the file
+// that makes a core for Swift, which holds the core whole.
+let limits: [CSetting] = [
+  .define("PORTAL_MAX_EXPOSED", to: "4"),
+  .define("PORTAL_MAX_CONNECTIONS", to: "16"),
+  .define("PORTAL_QUEUE_SIZE", to: "16384"),
+  .define("PORTAL_FRAME_SIZE", to: "16384"),
+]
+
+let package = Package(
+  name: "CeilPortals",
+  platforms: [.macOS(.v14), .iOS(.v17)],
+  products: [
+    // The portals core in C, run from Swift, with a medium in memory and the ethers that need nothing beyond
+    // Foundation: two named pipes, a program this side starts, and a USB serial port.
+    .library(name: "CeilPortals", targets: ["CeilPortals"]),
+    // The Bluetooth LE ether, apart, so that an app without Bluetooth does not link CoreBluetooth.
+    .library(name: "CeilPortalsBle", targets: ["CeilPortalsBle"]),
+  ],
+  targets: [
+    // The portals core in C: the C library's own files, from its repository, a git submodule in `portals-c`.
+    .target(
+      name: "CPortalsCore", path: "portals-c/core", sources: ["src/portals.c", "src/cbor.c"], publicHeadersPath: "src",
+      cSettings: limits),
+    // What makes a core for Swift, with this package's table.
+    .target(name: "CPortals", dependencies: ["CPortalsCore"], cSettings: limits),
+    .target(name: "CeilPortals", dependencies: ["CPortals"], swiftSettings: [.swiftLanguageMode(.v5)]),
+    .target(name: "CeilPortalsBle", dependencies: ["CeilPortals"], swiftSettings: [.swiftLanguageMode(.v5)]),
+    .executableTarget(name: "CeilPortalsTry", dependencies: ["CeilPortals"], swiftSettings: [.swiftLanguageMode(.v5)]),
+    .executableTarget(
+      name: "CeilPortalsChecks", dependencies: ["CeilPortals", "CeilPortalsBle"],
+      swiftSettings: [.swiftLanguageMode(.v5)]),
+    .testTarget(name: "CeilPortalsTests", dependencies: ["CeilPortals"], swiftSettings: [.swiftLanguageMode(.v5)]),
+  ]
+)

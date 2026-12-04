@@ -1,0 +1,57 @@
+// Copyright (c) 2026 ceil.dev
+// SPDX-License-Identifier: MIT
+
+#include "shim.h"
+#include <stdlib.h>
+
+// The core and the app's two functions, in one block. The core comes first, so a pointer to it is
+// a pointer to the block.
+typedef struct {
+  portals_core core;
+  portals_send send;
+  portals_allow allow;
+} block;
+
+static void ether_send(uint32_t link, const uint8_t *frame, size_t length, portals_core *core) {
+  ((block *)core)->send(getFromState(core, context), link, frame, length);
+}
+
+static bool allow_call(const portal_event *call, portals_core *core) {
+  return ((block *)core)->allow(getFromState(core, context), call);
+}
+
+// A link carries the frames of this side alone: there is nothing to listen for.
+static const portal_api api = { .etherSend = ether_send, .etherListen = portal_unshared, .etherUnlisten = portal_unshared,
+                                .allow = allow_call, .random = arc4random, PORTAL_CBOR, PORTAL_OPERATIONS };
+
+const portals_limits portals_built = { PORTAL_MAX_EXPOSED, PORTAL_MAX_CONNECTIONS };
+
+portals_core *portals_new(void *context, portals_send send, portals_allow allow) {
+  block *b = calloc(1, sizeof *b);
+  if (!b) return NULL;
+  b->core.api = &api;
+  b->core.context = context;
+  b->send = send;
+  b->allow = allow;
+  return &b->core;
+}
+
+void portals_free(portals_core *core) {
+  free(core);
+}
+
+void portals_say(portals_core *core, uint32_t link) {
+  for (size_t at = 0; at < PORTAL_MAX_CONNECTIONS; at++) {
+    portal_connection *c = &getFromState(core, connections)[at];
+    if (getFromState(c, handle) && getFromState(c, link) == link) setInState(c, dirty, true);
+  }
+}
+
+bool portals_stands(portals_core *core, uint32_t link) {
+  for (size_t at = 0; at < PORTAL_MAX_CONNECTIONS; at++) {
+    portal_connection *c = &getFromState(core, connections)[at];
+    if (!getFromState(c, handle) || getFromState(c, link) != link) continue;
+    if (!getFromState(c, hosted) || getFromState(c, opened) || getFromState(c, quiet) < PORTAL_QUIET_TICKS) return true;
+  }
+  return false;
+}

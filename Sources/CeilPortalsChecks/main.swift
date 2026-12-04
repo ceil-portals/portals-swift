@@ -1,0 +1,369 @@
+// Copyright (c) 2026 ceil.dev
+// SPDX-License-Identifier: MIT
+
+// The checks of this package, as a program: `swift run CeilPortalsChecks`. One line for each check, then the count;
+// the exit code is 1 when a check is wrong.
+//
+//   - The packets: the rules of the Bluetooth ether against the cases of the C library,
+//     `portals-c/ether-ble/conformance/packets.json` in this package. A case under "cut" gives a frame and a room,
+//     and the packets the frame leaves as. A case under "join" gives a capacity and the packets that arrive, and the
+//     frames handed on. Bytes are hex.
+//   - The core: two cores in this program over a medium in memory.
+//   - The programs, in `Programs.swift`: a program found in PATH, and this program started again by itself, which
+//     exposes over `StdioEther` and whose standard error is passed on, and once more as one that only waits for its
+//     standard input to end.
+import CeilPortals
+import CeilPortalsBle
+import Foundation
+
+// The copy of this program that a check starts runs nothing else: its standard output carries frames.
+if CommandLine.arguments.contains(startedCopy) { await runAsStartedCopy() }
+if CommandLine.arguments.contains(idleCopy) { await runAsIdleCopy() }
+
+/// This package's folder: main.swift → CeilPortalsChecks → Sources → the package.
+let package = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+  .deletingLastPathComponent()
+
+var checks = 0, wrong = 0
+
+/// One line for a check: ok when what came is what was expected.
+@MainActor func check(_ label: String, _ came: String, _ expected: String) {
+  checks += 1
+  guard came != expected else { return print("  ok  ", label) }
+  wrong += 1
+  print("  FAIL", "\(label): gave \(came), expected \(expected)")
+}
+
+// ── the packets ──────────────────────────────────────────────────────────────
+
+struct Fixture: Decodable {
+  struct Cut: Decodable {
+    let name: String, room: Int, frame: String, packets: [String]
+  }
+  struct Join: Decodable {
+    let name: String, capacity: Int, packets: [String], frames: [String]
+  }
+  let cut: [Cut], join: [Join]
+}
+
+/// Bytes from hex. nil when it is not hex.
+func bytes(_ hex: String) -> [UInt8]? {
+  let digits = Array(hex.utf8)
+  guard digits.count % 2 == 0 else { return nil }
+  var out: [UInt8] = []
+  for at in stride(from: 0, to: digits.count, by: 2) {
+    guard let byte = UInt8(String(decoding: digits[at ..< at + 2], as: UTF8.self), radix: 16) else { return nil }
+    out.append(byte)
+  }
+  return out
+}
+
+func hex(_ bytes: [UInt8]) -> String {
+  bytes.map { String(format: "%02x", $0) }.joined()
+}
+
+let cases = package.appendingPathComponent("portals-c/ether-ble/conformance/packets.json")
+if let fixture = try? JSONDecoder().decode(Fixture.self, from: Data(contentsOf: cases)) {
+  for test in fixture.cut {
+    let came = bytes(test.frame).map { BlePackets.cut($0, room: test.room).map(hex).joined(separator: " ") }
+    check("cut: \(test.name)", came ?? "hex that cannot be read", test.packets.joined(separator: " "))
+  }
+  for test in fixture.join {
+    let packets = test.packets.compactMap(bytes)
+    var joined = BleJoined(capacity: test.capacity)
+    let came = packets.count == test.packets.count ? packets.compactMap { joined.take($0) }.map(hex) : nil
+    check("join: \(test.name)", came?.joined(separator: " ") ?? "hex that cannot be read", test.frames.joined(separator: " "))
+  }
+} else {
+  check("packets: the cases", "nothing read", cases.path)
+}
+
+// ── the core ─────────────────────────────────────────────────────────────────
+
+/// A value as one line of JSON, keys in order. "nothing" for no value.
+func json(_ value: Any?) -> String {
+  guard let value else { return "nothing" }
+  let data = try? JSONSerialization.data(withJSONObject: value, options: [.fragmentsAllowed, .sortedKeys])
+  return data.map { String(decoding: $0, as: UTF8.self) } ?? "\(value)"
+}
+
+/// What a call came to: its value as JSON, or the error it threw.
+@MainActor func outcome(_ call: () async throws -> Any?) async -> String {
+  do { return json(try await call()) } catch { return "\(error)" }
+}
+
+/// Waits until `done` holds, for five seconds at most.
+@MainActor func until(_ done: () -> Bool) async {
+  let start = Date()
+  while !done() && Date().timeIntervalSince(start) < 5 { try? await Task.sleep(for: .milliseconds(10)) }
+}
+
+/// Entering, calling, a reply and an error, and the host calling the visitor back.
+@MainActor func enteringAndCalling() async {
+  let medium = LocalMedium(), home = PortalsCore(), away = PortalsCore()
+  var came: [String] = []
+  do {
+    try home.expose(
+      "sensor", over: medium, description: "a sensor", allow: .everyone,
+      actions: [
+        "read": { _, _ in ["celsius": 21] },
+        "echo": { payload, _ in payload },
+        "rename": { _, _ in throw PortalError(code: "denied", message: "not yours") },
+        "ask": { _, visitor in try await visitor.call("name") },
+      ],
+      onOpen: { came.append($0.who) })
+    let sensor = try await away.enter("sensor", over: medium.ether(who: "alice"), actions: ["name": { _ in "alice's phone" }])
+    let sample: [String: Any] = ["a": 1, "b": [true, NSNull(), -3, 1.5], "c": "héllo ✓"]
+    check("enter: let in by everyone", sensor.name, "sensor")
+    check("call: a reply", await outcome { try await sensor.call("read") }, #"{"celsius":21}"#)
+    check(
+      "call: a payload, and its value", await outcome { try await sensor.call("echo", sample) },
+      #"{"a":1,"b":[true,null,-3,1.5],"c":"héllo ✓"}"#)
+    check("call: an error the action throws", await outcome { try await sensor.call("rename") }, "denied: not yours")
+    check("call: an action that is not there", await outcome { try await sensor.call("nothing") }, "unknown")
+    check("call: the host calls the visitor back", await outcome { try await sensor.call("ask") }, #""alice's phone""#)
+    check(
+      "@describe: with no type", await outcome { try await sensor.call("@describe") },
+      #"{"actions":{},"description":"a sensor","id":"sensor"}"#)
+    check("onOpen: who came in", came.joined(separator: ", "), "alice")
+    sensor.close()
+  } catch {
+    check("enter: let in by everyone", "\(error)", "let in")
+  }
+  home.unexpose("sensor")
+}
+
+/// Tables of actions kept in variables: written as a literal, filled by name, and an action taken out by name.
+@MainActor func tablesInVariables() async {
+  let medium = LocalMedium(), home = PortalsCore(), away = PortalsCore()
+  var actions: Actions = ["rename": { _, _ in nil }]
+  actions["ask"] = { _, visitor in try await visitor.call("name") }
+  actions["rename"] = nil
+  var mine: VisitorActions = [:]
+  mine["name"] = { _ in "alice's phone" }
+  do {
+    try home.expose("sensor", over: medium, allow: .everyone, actions: actions)
+    let sensor = try await away.enter("sensor", over: medium.ether(who: "alice"), actions: mine)
+    check(
+      "tables: an action set by name calls back one the visitor set by name",
+      await outcome { try await sensor.call("ask") }, #""alice's phone""#)
+    check("tables: an action taken out by name", await outcome { try await sensor.call("rename") }, "unknown")
+    check("tables: what a name holds", "\(actions["ask"] != nil), \(actions["rename"] != nil)", "true, false")
+    sensor.close()
+  } catch {
+    check("tables: let in by everyone", "\(error)", "let in")
+  }
+  home.unexpose("sensor")
+}
+
+/// A name exposed with nothing said about who gets in lets nobody in.
+@MainActor func nobodyUnlessSaid() async {
+  let medium = LocalMedium(), home = PortalsCore(), away = PortalsCore()
+  try? home.expose("sensor", over: medium, actions: ["read": { _, _ in 21 }])
+  var entered = "let in"
+  do { _ = try await away.enter("sensor", over: medium.ether(who: "alice")) } catch { entered = "\(error)" }
+  check("enter: denied where nothing says who gets in", entered, "denied")
+  home.unexpose("sensor")
+}
+
+/// `allow` is asked for every call into the name, entering first.
+@MainActor func askedForEveryCall() async {
+  let medium = LocalMedium(), home = PortalsCore(), away = PortalsCore()
+  var asked: [String] = []
+  try? home.expose(
+    "sensor", over: medium,
+    allow: Allow { who, action in
+      asked.append("\(who) \(action)")
+      return who == "alice" && action != "rename"
+    },
+    actions: ["read": { _, _ in 21 }, "rename": { _, _ in nil }])
+  do {
+    let sensor = try await away.enter("sensor", over: medium.ether(who: "alice"))
+    check("allow: a call it lets through", await outcome { try await sensor.call("read") }, "21")
+    check("allow: a call it does not", await outcome { try await sensor.call("rename") }, "denied")
+    sensor.close()
+  } catch {
+    check("allow: alice is let in", "\(error)", "let in")
+  }
+  var entered = "let in"
+  do { _ = try await away.enter("sensor", over: medium.ether(who: "bob")) } catch { entered = "\(error)" }
+  check("allow: bob is not let in", entered, "denied")
+  check(
+    "allow: asked for every call, entering first", asked.joined(separator: ", "),
+    "alice @enter, alice read, alice rename, bob @enter")
+  home.unexpose("sensor")
+}
+
+/// What `@describe` answers for a name exposed with a type.
+@MainActor func describedWithAType() async {
+  let medium = LocalMedium(), home = PortalsCore(), away = PortalsCore()
+  try? home.expose(
+    "thermostat", over: medium, description: "a thermostat", type: "env", allow: .everyone,
+    actions: ["get": { _, _ in ["celsius": 18] }])
+  do {
+    let thermostat = try await away.enter("thermostat", over: medium.ether())
+    check(
+      "@describe: with a type", await outcome { try await thermostat.call("@describe") },
+      #"{"actions":{},"description":"a thermostat","id":"thermostat","type":"env"}"#)
+    check("call: an action of a name with a type", await outcome { try await thermostat.call("get", [String]()) }, #"{"celsius":18}"#)
+    thermostat.close()
+  } catch {
+    check("@describe: with a type", "\(error)", "let in")
+  }
+  home.unexpose("thermostat")
+}
+
+/// Four calls at once whose answers are about 6,000 bytes each: a connection's queue holds two of them at a time. A
+/// host takes a call only while none of its own entries waits to be confirmed, so each action waits a moment before it
+/// answers: the host has taken all four calls when it makes the first answer, and two answers find no room.
+@MainActor func answersThatFindNoRoom() async {
+  let medium = LocalMedium(), home = PortalsCore(), away = PortalsCore()
+  let answer = String(repeating: "x", count: 6000)
+  try? home.expose(
+    "sensor", over: medium, allow: .everyone,
+    actions: [
+      "read": { _, _ in
+        try await Task.sleep(for: .milliseconds(50))
+        return answer
+      }
+    ])
+  do {
+    let sensor = try await away.enter("sensor", over: medium.ether())
+    let calls = (1 ... 4).map { _ in Task { await outcome { try await sensor.call("read", timeout: .seconds(10)) } } }
+    var came: [String] = []
+    for call in calls {
+      let value = await call.value
+      came.append(value == json(answer) ? "whole" : value)
+    }
+    check(
+      "call: four answers that find no room together, each whole", came.joined(separator: ", "),
+      "whole, whole, whole, whole")
+    sensor.close()
+  } catch {
+    check("call: four answers that find no room together, each whole", "\(error)", "let in")
+  }
+  home.unexpose("sensor")
+}
+
+/// A name is an id of the frames, 1 to 36 visible ASCII characters: the core takes no other.
+@MainActor func namesAreIds() async {
+  let medium = LocalMedium(), home = PortalsCore(), away = PortalsCore()
+  var exposed = "exposed", entered = "let in"
+  do { try home.expose("two words", over: medium) } catch { exposed = "\(error)" }
+  do { _ = try await away.enter("two words", over: medium.ether()) } catch { entered = "\(error)" }
+  let refused = #"failed: "two words" is not an id: an id is 1 to 36 visible ASCII characters, from ! to ~"#
+  check("expose: a name that is not an id", exposed, refused)
+  check("enter: a name that is not an id", entered, refused)
+}
+
+/// One core exposes 4 names at once, and holds 16 connections at once, entered and hosted together: one more is
+/// refused, and the refusal says the limit.
+@MainActor func everyPlaceTaken() async {
+  let medium = LocalMedium(), home = PortalsCore(), away = PortalsCore()
+  let names = ["a", "b", "c", "d"]
+  var fifth = "exposed", refused = "nothing refused"
+  for name in names { try? home.expose(name, over: medium, allow: .everyone) }
+  do { try home.expose("e", over: medium) } catch { fifth = "\(error)" }
+  check("expose: a fifth name", fifth, "failed: every place is taken: one core exposes 4 names at once")
+  var sides: [HostSide] = []
+  do {
+    let ether = medium.ether()
+    for _ in 1 ... 17 { sides.append(try await away.enter("a", over: ether)) }
+  } catch {
+    refused = "\(error)"
+  }
+  check(
+    "enter: a seventeenth connection of one core", "\(sides.count) let in, then \(refused)",
+    "16 let in, then failed: every place is taken: one core holds 16 connections at once")
+  sides.forEach { $0.close() }
+  for name in names { home.unexpose(name) }
+}
+
+/// A visitor leaves, and the host takes a name back: each side is over with `gone`, and only the other side is told.
+@MainActor func leavingAndUnexposing() async {
+  let medium = LocalMedium(), home = PortalsCore(), away = PortalsCore()
+  var gone: [String] = []
+  try? home.expose(
+    "sensor", over: medium, allow: .everyone, actions: ["read": { _, _ in 21 }],
+    onClose: { visitor, why in gone.append("\(visitor.who) \(why)") })
+  do {
+    let sensor = try await away.enter("sensor", over: medium.ether(who: "alice"))
+    sensor.close()
+    check("close: a call after it", await outcome { try await sensor.call("read") }, "gone: left")
+    await until { !gone.isEmpty }
+    check("close: the host is told", gone.joined(separator: ", "), "alice gone: left")
+    var told: [String] = []
+    let again = try await away.enter("sensor", over: medium.ether(who: "alice"), onClose: { told.append("\($0)") })
+    home.unexpose("sensor")
+    await until { !told.isEmpty }
+    check("unexpose: the visitor is told", told.joined(separator: ", "), "gone: closed")
+    check(
+      "unexpose: a call after it", await outcome { try await again.call("read", timeout: .seconds(5)) }, "gone: closed")
+    check("unexpose: the host is not told what it did itself", gone.joined(separator: ", "), "alice gone: left")
+  } catch {
+    check("close: let in", "\(error)", "let in")
+  }
+}
+
+/// An ether that carries its first frame out and none after it: a far side that is let in, whose next frame the
+/// host does not get.
+@MainActor final class OneFrameEther: PortalsEther {
+  private let under: any PortalsEther
+  private var sent = 0
+
+  init(_ under: any PortalsEther) {
+    self.under = under
+  }
+
+  func attach(
+    receive: @escaping @MainActor @Sendable ([UInt8]) -> Void, ended: @escaping @MainActor @Sendable (String) -> Void
+  ) throws {
+    try under.attach(receive: receive, ended: ended)
+  }
+
+  func send(_ frame: [UInt8]) {
+    sent += 1
+    if sent == 1 { under.send(frame) }
+  }
+
+  func detach() {
+    under.detach()
+  }
+}
+
+/// A host has a visitor from the first frame the visitor sends once it is let in. A name taken back before that
+/// frame is told to that far side too.
+@MainActor func takenBackBeforeTheVisitorCameIn() async {
+  let medium = LocalMedium(), home = PortalsCore(), away = PortalsCore()
+  var came = 0, told: [String] = []
+  try? home.expose("sensor", over: medium, allow: .everyone, onOpen: { _ in came += 1 })
+  do {
+    let sensor = try await away.enter(
+      "sensor", over: OneFrameEther(medium.ether(who: "alice")), onClose: { told.append("\($0)") })
+    home.unexpose("sensor")
+    await until { !told.isEmpty }
+    check("unexpose: a far side that was let in and has not come in is told", told.joined(separator: ", "), "gone: closed")
+    check("unexpose: the host had not seen it come in", "\(came)", "0")
+    check(
+      "unexpose: a call of that far side after it",
+      await outcome { try await sensor.call("read", timeout: .seconds(5)) }, "gone: closed")
+  } catch {
+    check("unexpose: a far side that was let in and has not come in is told", "\(error)", "let in")
+  }
+}
+
+await enteringAndCalling()
+await tablesInVariables()
+await nobodyUnlessSaid()
+await askedForEveryCall()
+await describedWithAType()
+await answersThatFindNoRoom()
+await namesAreIds()
+await everyPlaceTaken()
+await leavingAndUnexposing()
+await takenBackBeforeTheVisitorCameIn()
+await foundInPath()
+await startedByAnother()
+await idleUntilInputEnds()
+print(wrong == 0 ? "PASS, \(checks) checks" : "FAIL, \(wrong) of \(checks) checks")
+exit(wrong == 0 ? 0 : 1)
