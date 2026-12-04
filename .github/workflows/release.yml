@@ -1,0 +1,40 @@
+# Makes the GitHub release when a version tag is pushed.
+#
+# A Swift package has no registry to be uploaded to: a package takes this one from the repository, by its version
+# tag. So the tag is the release, from the moment it is pushed, and this run only builds and tests what was tagged
+# and writes the GitHub release. Have CI pass on main before tagging.
+#
+# To release:
+#   1. If the README's install line should name the new version, change it, merge it to main, and wait for CI.
+#   2. git tag -a v0.2.0 -m 0.2.0 && git push origin v0.2.0
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency: release
+
+jobs:
+  release:
+    runs-on: macos-latest
+    permissions:
+      contents: write # the GitHub release
+    steps:
+      # The portals core in C is a git submodule.
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - run: swift --version
+      - run: swift build
+      - run: swift test
+
+      - name: GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1 ||
+            gh release create "$GITHUB_REF_NAME" --verify-tag --title "${GITHUB_REF_NAME#v}" --generate-notes

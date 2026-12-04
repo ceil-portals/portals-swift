@@ -1,0 +1,22 @@
+# The build and the tests of the package, on every push to main and on every pull request.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: macos-latest
+    steps:
+      # The portals core in C is a git submodule.
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - run: swift --version
+      - run: swift build
+      - run: swift test
