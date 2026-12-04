@@ -13,7 +13,7 @@ A package takes it by its address, and a target takes the products by name:
 
 ```swift
 dependencies: [
-  .package(url: "https://github.com/ceil-portals/portals-swift", branch: "main")
+  .package(url: "https://github.com/ceil-portals/portals-swift", from: "0.1.0")
 ],
 targets: [
   .target(name: "MyApp", dependencies: [.product(name: "CeilPortals", package: "portals-swift")])
