@@ -4,21 +4,25 @@
 #if os(macOS)
 import Foundation
 
-/// An ether to a program this side starts, such as `ssh` running a command on another computer: the frames of
-/// `PipeEther`, each behind its length in two bytes, high byte first, over the program's standard input and
-/// output. Each line the program writes on its standard error is written on this program's standard error as it
-/// comes, and when the program ends by itself, the reason given is the last of them that is not blank.
+/// An ether to a program this side starts, such as `ssh` running a command on another computer, over the program's
+/// standard input and output, using the same framing as `PipeEther`: each frame is prefixed with its length as a
+/// 2-byte big-endian integer. Each line the program writes to its standard error is written to the application's
+/// standard error as it arrives, and when the program exits on its own, the reason is the last non-blank line.
 @MainActor public final class ProgramEther: PortalsEther {
   private let command: String
   private let arguments: [String]
   private let environment: [String: String]
   private var run: Run?  // while attached
 
-  /// `command`: the program's path, or a name with no `/` in it, which is looked for in the `PATH` the program
-  /// gets, the one `environment` gives, else the app's own: the first executable file of that name is the program.
-  /// The program is started when the core attaches the ether, and ended when the core detaches it. `environment`,
-  /// when not empty, is given on top of the app's own environment, these winning; otherwise the program inherits
-  /// the app's environment as it is.
+  /// Creates an ether to a program. The program is started when the core attaches the ether, and ended when the
+  /// core detaches it.
+  ///
+  /// - Parameters:
+  ///   - command: The program's path, or a name without a `/`, which is looked up in the `PATH` that the program
+  ///     gets: the one in `environment`, if set, otherwise the application's own. The first executable file with
+  ///     that name is the program.
+  ///   - environment: If it is not empty, the program gets the application's own environment plus these variables,
+  ///     which take precedence. Otherwise the program inherits the application's environment unchanged.
   public init(command: String, arguments: [String] = [], environment: [String: String] = [:]) {
     self.command = command
     self.arguments = arguments
@@ -34,8 +38,8 @@ import Foundation
       return stat(path, &info) == 0 && info.st_mode & S_IFMT == S_IFREG && access(path, X_OK) == 0
     }
     guard let found else { throw unstarted("it is not in PATH") }
-    // Two pipes of this side's own, so that each end has one owner: the program gets one end of each, and the
-    // reader and the writer of `Pipes` the other.
+    // Two pipes created by this side, so that each end has one owner: the program gets one end of each, and the
+    // reader and the writer of `Pipes` get the other.
     var toProgram: [Int32] = [-1, -1], fromProgram: [Int32] = [-1, -1]
     guard pipe(&toProgram) == 0 else { throw unstarted(String(cString: strerror(errno))) }
     guard pipe(&fromProgram) == 0 else {
@@ -49,7 +53,7 @@ import Foundation
     _ = fcntl(input, F_SETFD, FD_CLOEXEC)
     _ = fcntl(output, F_SETFD, FD_CLOEXEC)
     _ = fcntl(input, F_SETFL, fcntl(input, F_GETFL) | O_NONBLOCK)
-    _ = fcntl(output, F_SETNOSIGPIPE, 1)  // a program that went away cannot end the app
+    _ = fcntl(output, F_SETNOSIGPIPE, 1)  // a program that has gone away cannot terminate the application
 
     let process = Process()
     let itsInput = FileHandle(fileDescriptor: toProgram[0], closeOnDealloc: true)
@@ -70,11 +74,11 @@ import Foundation
       Darwin.close(output)
       throw unstarted(error.localizedDescription)
     }
-    // The program holds its own copies of its ends now.
+    // After `run()`, the program holds its own copies of its ends.
     try? itsInput.close()
     try? itsOutput.close()
 
-    // Read to the end, so that a program that says a lot on its standard error is never stopped by a full pipe.
+    // Read until the end, so that a program that writes a lot to its standard error never blocks on a full pipe.
     let said = ErrorLines()
     itsErrors.fileHandleForReading.readabilityHandler = { handle in
       let chunk = handle.availableData
@@ -86,11 +90,11 @@ import Foundation
     run.pipes = Pipes(
       input: input, output: output, otherEndOpen: true, receive: receive,
       ended: { [weak self, weak run] reason in
-        // The program's output ended. Its last words may still be on their way: it is given a moment to end.
+        // The program's output ended. Its last lines may still be arriving, so it is given a moment to exit.
         Task { @MainActor in
           for _ in 0..<20 where process.isRunning { try? await Task.sleep(for: .milliseconds(50)) }
           try? await Task.sleep(for: .milliseconds(50))
-          guard let self, let run, self.run === run else { return }  // detached meanwhile: nobody is told
+          guard let self, let run, self.run === run else { return }  // detached meanwhile: `ended` is not called
           ended(said.line ?? reason)
         }
       })
@@ -106,9 +110,9 @@ import Foundation
   public func detach() {
     guard let run else { return }
     self.run = nil
-    run.pipes.close()  // what was sent before still leaves, then the program's input ends
+    run.pipes.close()  // frames sent before are still written, then the program's input ends
     let process = run.process
-    // A program that does not end with its input is ended.
+    // A program that does not exit when its input ends is terminated.
     DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(500)) {
       if process.isRunning { process.terminate() }
     }
@@ -119,7 +123,7 @@ import Foundation
   }
 }
 
-/// A program that runs, and the two ends this side holds.
+/// A running program, and the two pipe ends this side holds.
 @MainActor private final class Run {
   let process: Process
   var pipes: Pipes!
@@ -127,14 +131,15 @@ import Foundation
   init(process: Process) { self.process = process }
 }
 
-/// What a program writes on its standard error, read as it comes: each line is written on this program's standard
-/// error, its bytes as they are and a newline, and the last that is not blank is kept, trimmed.
+/// What a program writes to its standard error, read as it arrives: each line is written to the application's
+/// standard error, its bytes unchanged and followed by a newline, and the last non-blank line is kept, trimmed.
 private final class ErrorLines: @unchecked Sendable {
   private let lock = NSLock()
   private var pending: [UInt8] = []
   private var last: String?
 
-  /// `chunk` is empty at the end, where a line with no newline after it is whole.
+  /// Handles a chunk read from the program's standard error. `chunk` is empty at the end of the stream, where a
+  /// last line without a newline is complete.
   func heard(_ chunk: Data) {
     lock.withLock {
       pending += chunk
@@ -148,7 +153,7 @@ private final class ErrorLines: @unchecked Sendable {
     }
   }
 
-  /// The last line that is not blank, a line with no newline after it yet included.
+  /// The last non-blank line, including a line that has no newline after it yet.
   var line: String? {
     lock.withLock {
       let rest = String(decoding: pending, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)

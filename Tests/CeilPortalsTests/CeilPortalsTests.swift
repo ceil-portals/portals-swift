@@ -5,8 +5,8 @@ import CeilPortals
 import Foundation
 import XCTest
 
-/// The Swift face of the core: two cores in one process over a medium in memory. The checks program,
-/// `CeilPortalsChecks`, checks the same.
+/// Tests of the core's Swift API: two cores in one process over an in-memory medium. The test program
+/// `CeilPortalsChecks` tests the same things.
 @MainActor final class CeilPortalsTests: XCTestCase {
   func testEnteringCallingAReplyAnErrorAndTheHostCallingTheVisitorBack() async throws {
     let medium = LocalMedium(), home = PortalsCore(), away = PortalsCore()
@@ -91,8 +91,8 @@ import XCTest
     var exposed = "exposed", entered = "let in"
     do { try home.expose("two words", over: medium) } catch { exposed = "\(error)" }
     do { _ = try await away.enter("two words", over: medium.ether()) } catch { entered = "\(error)" }
-    XCTAssertEqual(exposed, #"failed: "two words" is not an id: an id is 1 to 36 visible ASCII characters, from ! to ~"#)
-    XCTAssertEqual(entered, #"failed: "two words" is not an id: an id is 1 to 36 visible ASCII characters, from ! to ~"#)
+    XCTAssertEqual(exposed, #"failed: "two words" is not a valid id: an id must be 1 to 36 visible ASCII characters (! to ~)"#)
+    XCTAssertEqual(entered, #"failed: "two words" is not a valid id: an id must be 1 to 36 visible ASCII characters (! to ~)"#)
   }
 
   func testLeavingAndUnexposingEndEachSideWithGoneAndOnlyTheOtherSideIsTold() async throws {
@@ -117,8 +117,8 @@ import XCTest
     XCTAssertEqual(gone, ["alice gone: left"])
   }
 
-  /// A host has a visitor from the first frame the visitor sends once it is let in. A name taken back before that
-  /// frame is told to that far side too.
+  /// A host has a visitor from the first frame the visitor sends after it is accepted. If the name is unexposed
+  /// before that frame, that peer is notified too.
   func testANameTakenBackBeforeTheVisitorCameInIsToldToThatFarSide() async throws {
     let medium = LocalMedium(), home = PortalsCore(), away = PortalsCore()
     var came = 0, told: [String] = []
@@ -134,8 +134,8 @@ import XCTest
   }
 }
 
-/// An ether that carries its first frame out and none after it: a far side that is let in, whose next frame the
-/// host does not get.
+/// An ether that sends its first frame and none after it: a peer that is accepted, but whose next frame the host
+/// does not receive.
 @MainActor private final class OneFrameEther: PortalsEther {
   private let under: any PortalsEther
   private var sent = 0
@@ -160,19 +160,19 @@ import XCTest
   }
 }
 
-/// A value as one line of JSON, keys in order. "nothing" for no value.
+/// A value as one line of JSON, with sorted keys, or "nothing" for no value.
 private func json(_ value: Any?) -> String {
   guard let value else { return "nothing" }
   let data = try? JSONSerialization.data(withJSONObject: value, options: [.fragmentsAllowed, .sortedKeys])
   return data.map { String(decoding: $0, as: UTF8.self) } ?? "\(value)"
 }
 
-/// What a call came to: its value as JSON, or the error it threw.
+/// The outcome of a call: its value as JSON, or the error it threw.
 @MainActor private func outcome(_ call: () async throws -> Any?) async -> String {
   do { return json(try await call()) } catch { return "\(error)" }
 }
 
-/// Waits until `done` holds, for five seconds at most.
+/// Waits until `done` returns true, for at most five seconds.
 @MainActor private func until(_ done: () -> Bool) async {
   let start = Date()
   while !done() && Date().timeIntervalSince(start) < 5 { try? await Task.sleep(for: .milliseconds(10)) }

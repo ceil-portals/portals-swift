@@ -1,12 +1,12 @@
 // Copyright (c) 2026 ceil.dev
 // SPDX-License-Identifier: MIT
 
-// A run by hand, not a test: `CeilPortalsTry --run <name> <program> [argument ...]` starts a program that speaks on
-// its standard input and output, enters a name it exposes, asks it things and prints one line for each. An env has
-// its properties read, written and called by path; anything else has each action called that it says it has, with
-// no payload. `CeilPortalsTry <base> [name]` does the same over two named pipes, with a program that was started
-// first and reads <base>.in and writes <base>.out. The name is the last part of <base> when it is not given.
-// `--help` or `-h` prints the usage.
+// A manual run, not a test: `CeilPortalsTry --run <name> <program> [argument ...]` starts a program that talks over
+// its standard input and output, enters a name it exposes, makes requests and prints one line for each. For an env,
+// it reads, writes and calls the properties by path; for anything else, it calls each action that the host lists,
+// with no payload. `CeilPortalsTry <base> [name]` does the same over two named pipes, with a program that was
+// started first and reads <base>.in and writes <base>.out. If the name is not given, it is the last component of
+// <base>. `--help` or `-h` prints the usage.
 import CeilPortals
 import Foundation
 
@@ -26,11 +26,14 @@ func json(_ value: Any?) -> String {
   return data.map { String(decoding: $0, as: UTF8.self) } ?? "\(value)"
 }
 
-/// Reads, writes and calls the properties of an env. True when every answer
-/// was the one expected.
+/// Reads, writes and calls the properties of an env.
+///
+/// - Returns: True if every reply was the expected one.
 @MainActor func tryEnv(_ env: HostSide) async -> Bool {
   var fine = true
-  /// Prints `said` and what came back, or the error. `failing`: the code it should fail with.
+  /// Prints `said` and the result, or the error.
+  ///
+  /// - Parameter failing: The code that the call is expected to fail with.
   func ask(_ said: String, _ action: String, _ payload: Any?, failing: String? = nil) async -> Any? {
     do {
       let value = try await env.call(action, payload)
@@ -45,7 +48,7 @@ func json(_ value: Any?) -> String {
   }
   let schema = await ask("schema", "schema", nil)
   _ = await ask("get []", "get", [String]())
-  // Every property down to the nested ones, in the schema's order.
+  // Every property, including nested ones, in the schema's order.
   var nodes: [(path: [String], type: String, writable: Bool)] = []
   func walk(_ node: Any?, _ path: [String]) {
     for child in (node as? [String: Any])?["children"] as? [[String: Any]] ?? [] {
@@ -84,8 +87,8 @@ func json(_ value: Any?) -> String {
   return fine
 }
 
-/// Ends this program. A program it started that does not end with its input is ended half a second after its ether
-/// is let go, so this one stays that long first: it leaves nothing running behind it.
+/// Exits this program. A program it started that does not exit when its input ends is terminated half a second
+/// after its ether is detached, so this program waits that long first, to leave nothing running.
 @MainActor func end(_ code: Int32) async -> Never {
   if runs { try? await Task.sleep(for: .milliseconds(700)) }
   exit(code)
@@ -109,7 +112,7 @@ do {
   if (described as? [String: Any])?["type"] as? String == "env" {
     fine = await tryEnv(host)
   } else {
-    // Each action the host says it has, by name: a host in Swift names none.
+    // Each action that the host lists, by name. A host in Swift lists none.
     let actions = (described as? [String: Any])?["actions"] as? [String: Any] ?? [:]
     for action in actions.keys.sorted() {
       do {
