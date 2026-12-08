@@ -3,14 +3,17 @@
 
 import Foundation
 
-/// An ether to a program on this computer over two named pipes. Each frame goes behind its length in
-/// two bytes, high byte first.
+/// An ether to a program on this computer, over two named pipes. Each frame is prefixed with its length
+/// as a 2-byte big-endian integer.
 @MainActor public final class PipeEther: PortalsEther {
   private let toProgram, fromProgram: String
   private var pipes: Pipes?  // while attached
 
-  /// `toProgram`: the named pipe the program reads from. `fromProgram`: the one it writes to. Both are
-  /// opened when the core attaches the ether.
+  /// Creates an ether over two named pipes. Both are opened when the core attaches the ether.
+  ///
+  /// - Parameters:
+  ///   - toProgram: The named pipe the program reads from.
+  ///   - fromProgram: The named pipe the program writes to.
   public init(toProgram: String, fromProgram: String) {
     self.toProgram = toProgram
     self.fromProgram = fromProgram
@@ -28,7 +31,7 @@ import Foundation
       throw error
     }
     _ = fcntl(output, F_SETFL, fcntl(output, F_GETFL) & ~O_NONBLOCK)
-    _ = fcntl(output, F_SETNOSIGPIPE, 1)  // a program that went away cannot end the app
+    _ = fcntl(output, F_SETNOSIGPIPE, 1)  // a program that has gone away cannot terminate the application
     let pipes = Pipes(input: input, output: output, receive: receive, ended: ended)
     self.pipes = pipes
     Thread { pipes.readFrames() }.start()
@@ -44,14 +47,16 @@ import Foundation
   }
 }
 
-/// An ether to a device on a USB serial port: the frames of `PipeEther`, each behind its
-/// length in two bytes, high byte first, over the one port in raw mode.
+/// An ether to a device on a USB serial port, over the single port in raw mode, using the same framing as
+/// `PipeEther`: each frame is prefixed with its length as a 2-byte big-endian integer.
 @MainActor public final class UsbEther: PortalsEther {
   private let port: String
   private var pipes: Pipes?  // while attached
 
-  /// `port`: a path such as `/dev/cu.usbmodem1101`, or the beginning of a name in `/dev` after `cu.`, such
-  /// as `usbmodem`: the first port that matches is opened.
+  /// Creates an ether over a USB serial port.
+  ///
+  /// - Parameter port: A path such as `/dev/cu.usbmodem1101`, or the beginning of a name in `/dev` after
+  ///   `cu.`, such as `usbmodem`. The first port that matches is opened.
   public init(port: String) {
     self.port = port
   }
@@ -90,8 +95,8 @@ import Foundation
   }
 }
 
-/// A USB port's path: as given when it begins with `/`, else the first in `/dev` whose name begins with `cu.`
-/// and the given beginning.
+/// Returns a USB port's path: `port` unchanged if it begins with `/`, otherwise the path of the first
+/// entry in `/dev` whose name begins with `cu.` followed by `port`.
 private func usbPort(_ port: String) throws -> String {
   if port.hasPrefix("/") { return port }
   let names = (try? FileManager.default.contentsOfDirectory(atPath: "/dev")) ?? []
@@ -114,19 +119,19 @@ private func openPipe(_ path: String, _ mode: Int32) throws -> Int32 {
 }
 
 /// The two ends, shared by the thread that reads and the queue that writes. Only the thread closes the
-/// reading end, and it reads whatever `poll` says: on macOS `poll` never says that the writer of a named
-/// pipe left, only a read does, and a close waits for a read that is under way on the same end. A reading
-/// end that `close` lets go does not block, so that the thread sees it go. This program's own standard
-/// input may block: nothing lets it go but its end.
+/// reading end, and it reads regardless of what `poll` reports: on macOS, `poll` never reports that the
+/// writer of a named pipe has closed it, only a read does, and a close waits for a read in progress on the
+/// same end. A reading end that `close` releases is non-blocking, so that the thread notices the close.
+/// The application's own standard input may block: only the end of that input stops the thread.
 final class Pipes: @unchecked Sendable {
   let input, output: Int32
-  let otherEndOpen: Bool  // the other side has its end open already: a read of nothing is its end
+  let otherEndOpen: Bool  // the other end is open already: a zero-byte read means it was closed
   let receive: @MainActor ([UInt8]) -> Void
   let ended: @MainActor (String) -> Void
   let writes = DispatchQueue(label: "PipeEther")
   let lock = NSLock()
-  var closed = false, over = false  // under `lock`
-  var shut = false  // the writing end is closed: on `writes` only
+  var closed = false, over = false  // guarded by `lock`
+  var shut = false  // the writing end is closed; used on `writes` only
 
   init(
     input: Int32, output: Int32, otherEndOpen: Bool = false, receive: @escaping @MainActor ([UInt8]) -> Void,
@@ -139,7 +144,7 @@ final class Pipes: @unchecked Sendable {
     self.ended = ended
   }
 
-  /// Reads frames until the program goes away or the ether is detached, then closes the reading end.
+  /// Reads frames until the other end goes away or the ether is detached, then closes the reading end.
   func readFrames() {
     defer { Darwin.close(input) }
     var buffer: [UInt8] = [], chunk = [UInt8](repeating: 0, count: 1 << 16)
@@ -147,14 +152,14 @@ final class Pipes: @unchecked Sendable {
     let opening = DispatchTime.now() + .seconds(3)  // how long the program has to open its end
     while !lock.withLock({ closed || over }) {
       var ready = pollfd(fd: input, events: Int16(POLLIN), revents: 0)
-      _ = poll(&ready, 1, 100)  // ends when bytes come, or after 100 ms
+      _ = poll(&ready, 1, 100)  // returns when bytes arrive, or after 100 ms
       let count = chunk.withUnsafeMutableBytes { Darwin.read(input, $0.baseAddress, $0.count) }
       if count < 0 && (errno == EAGAIN || errno == EINTR) { continue }
       if count == 0 && !started && DispatchTime.now() < opening {  // the program has not opened its end yet
         usleep(20_000)
         continue
       }
-      guard count > 0 else { return end("the program went away") }
+      guard count > 0 else { return end("the other end closed") }
       started = true
       buffer += chunk[..<count]
       var at = 0
@@ -169,9 +174,9 @@ final class Pipes: @unchecked Sendable {
     }
   }
 
-  /// Writes the frame behind its length, whole and in order, off the main thread.
+  /// Writes the frame, prefixed with its length, complete and in order, off the main thread.
   func send(_ frame: [UInt8]) {
-    guard frame.count <= 0xFFFF else { return }  // the length has two bytes
+    guard frame.count <= 0xFFFF else { return }  // the length is two bytes
     let bytes = [UInt8(frame.count >> 8), UInt8(frame.count & 0xFF)] + frame
     writes.async { [self] in
       var at = 0
@@ -182,14 +187,14 @@ final class Pipes: @unchecked Sendable {
         } else if count < 0 && errno == EINTR {
           continue
         } else {
-          return end("the program went away")
+          return end("the other end closed")
         }
       }
     }
   }
 
-  /// Frames sent before still leave, then the writing end closes; the thread closes the reading end.
-  /// The wait for the frames is 200 ms at most.
+  /// Frames sent before are still written, then the writing end is closed; the thread closes the reading
+  /// end. The wait for those frames is at most 200 ms.
   func close() {
     lock.withLock { closed = true }
     let done = DispatchSemaphore(value: 0)
@@ -200,7 +205,7 @@ final class Pipes: @unchecked Sendable {
     _ = done.wait(timeout: .now() + .milliseconds(200))
   }
 
-  /// The ether ended by itself. It is told once, and not after a detach.
+  /// Called when the ether ends on its own. `ended` is called once, and not after a detach.
   private func end(_ reason: String) {
     let first = lock.withLock { () -> Bool in
       defer { over = true }

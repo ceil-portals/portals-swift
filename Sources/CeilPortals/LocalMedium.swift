@@ -3,15 +3,16 @@
 
 import Foundation
 
-/// A medium in memory, for cores in one program: one exposes over the medium, and each of the others enters over an
-/// ether of it. A frame arrives a turn later, on the main actor.
+/// An in-memory medium, for cores in one program: one core exposes over the medium, and each of the others enters
+/// over an ether of the medium. A frame arrives one main-queue turn later, on the main actor.
 @MainActor public final class LocalMedium: PortalsMedium {
-  /// The core that hosts over the medium, while one does.
+  /// The callback of the core that hosts over the medium, while one does.
   fileprivate var arrived: (@MainActor (any PortalsEther, [UInt8]) -> Void)?
 
   public init() {}
 
-  /// A new ether of the medium, for a core that enters over it. The medium says the far side is `who`.
+  /// Returns a new ether of the medium, for a core that enters over it. The core that hosts over the medium gets
+  /// `who` as the sender's identity.
   public func ether(who: String = "") -> any PortalsEther {
     let near = LocalEnd(who: ""), far = LocalEnd(who: who)
     near.other = far
@@ -32,12 +33,13 @@ import Foundation
   }
 }
 
-/// One end of an ether in memory. A frame sent on it arrives at the other end: to the core that attached that end,
-/// or, while none has, to the core that hosts over the medium of that end.
+/// One end of an in-memory ether. A frame sent on it arrives at the other end: at the core that attached that end,
+/// or, while no core has, at the core that hosts over the medium of that end.
 @MainActor final class LocalEnd: PortalsEther {
   let who: String
   weak var other: LocalEnd?
-  /// The near end keeps the far end, which the hosting core attaches only while a visitor stands on it.
+  /// The near end holds the far end, which the hosting core attaches only while a visitor it has accepted is active
+  /// on it.
   var far: LocalEnd?
   /// The far end's medium.
   weak var medium: LocalMedium?

@@ -1,15 +1,15 @@
 # Portals in Swift
 
-Portals lets one program call the functions of another by name, over a pipe, a USB cable, Bluetooth or any other medium. A program exposes actions under a name, another enters that name and calls them, and each call ends with a value or an error. This package is portals in Swift, for the Mac, the iPhone and the iPad: the portals core in C, run from Swift, and the ethers that carry its frames. The core complies with CEIL Portals, version 1.
+Portals lets one compute environment reach another: a browser page, a server, a phone app, a microcontroller. One side exposes actions under a name, and the other enters that name and calls them. The calls travel over a pipe, a USB cable, Bluetooth or any other medium, and each call ends with a value or an error. This package is portals in Swift, for the Mac, the iPhone and the iPad. It contains the portals core, written in C and run from Swift, and the ethers, which carry the core's messages, called frames, over each medium. The core complies with CEIL Portals, version 1.
 
 ## The products
 
-| Product | What it holds |
+| Product | Contents |
 | --- | --- |
-| `CeilPortals` | The core, `PortalsCore`; the values a call carries; a medium in memory; and the ethers that need nothing beyond Foundation: two named pipes, a program this side starts, the program that started this one, and a USB serial port |
-| `CeilPortalsBle` | The Bluetooth LE ether. It is a product of its own, so that an app without Bluetooth does not link CoreBluetooth |
+| `CeilPortals` | The core, `PortalsCore`; the values a call carries; an in-memory medium; and the ethers that need only Foundation: over two named pipes, to a program this side starts, to the program that started this one, and over a USB serial port |
+| `CeilPortalsBle` | The Bluetooth LE ether. It is a separate product, so that an app that does not use Bluetooth does not link CoreBluetooth |
 
-A package takes it by its address, and a target takes the products by name:
+Add the package to your `Package.swift`, and the products you use to your target:
 
 ```swift
 dependencies: [
@@ -20,11 +20,11 @@ targets: [
 ]
 ```
 
-A file says `import CeilPortals`. The portals core in C comes with the package: the C library's repository is a git submodule of this one, in `portals-c`, and the Swift Package Manager fetches it by itself. A clone made by hand needs `git clone --recurse-submodules`, or `git submodule update --init` afterwards: without it, a build stops with `invalid custom path 'portals-c/core' for target 'CPortalsCore'`.
+Then `import CeilPortals` in each file that uses it. The portals core in C comes with the package: the C library's repository is a git submodule of this one, in `portals-c`, and the Swift Package Manager fetches it automatically. If you clone the repository yourself, use `git clone --recurse-submodules`, or run `git submodule update --init` afterwards. Without the submodule, the build fails with `invalid custom path 'portals-c/core' for target 'CPortalsCore'`.
 
 ## Enter a name and call an action
 
-The smallest program of [the portals libraries in C](https://github.com/ceil-portals/portals-c) exposes an action, `hello`, under the name `greeter`, and speaks on its standard input and output. On a Mac, this program starts it, enters `greeter` and calls `hello`:
+The smallest example program of [the portals libraries in C](https://github.com/ceil-portals/portals-c) exposes an action, `hello`, under the name `greeter`, and talks over its standard input and output. On a Mac, this code starts that program, enters `greeter` and calls `hello`:
 
 ```swift
 import CeilPortals
@@ -35,9 +35,9 @@ print(try await greeter.call("hello") ?? "nothing")  // hello
 greeter.close()
 ```
 
-`enter` waits until the host lets the visitor in, and gives the host's side as the visitor sees it, a `HostSide`: `call` calls one of the host's actions and waits for what it comes to, and `close()` leaves.
+`enter` waits until the host, the side that exposes the name, accepts this side as a visitor. It then returns a `HostSide`, the host's side of the connection as the visitor sees it: `call` calls one of the host's actions and waits for its result, and `close()` leaves the connection.
 
-## Expose actions and say who gets in
+## Expose actions
 
 ```swift
 import CeilPortals
@@ -53,29 +53,29 @@ let greeter = try await away.enter("greeter", over: medium.ether(who: "alice"))
 print(try await greeter.call("hello") ?? "nothing")  // hello, alice
 ```
 
-Here both sides are in one program, over a medium in memory. `expose` takes the name, the medium, who may enter, and the actions. An action is handed the payload of the call and the `Visitor` who made it, and what it gives back is what the call comes to.
+Here both sides are in one program, connected by an in-memory medium. `expose` takes the name, the medium, who may enter, and the actions. An action is called with the payload of the call and the `Visitor` that made it, and its return value is the result of the call.
 
-## Who gets in
+## Access control
 
-Nobody, unless the program says so. `allow` is asked for every call into the name, entering first (the call `@enter`), with what the medium says about the caller and the action called, and a call it answers false is answered `denied`. A name exposed with no `allow` lets nobody in: every visitor is answered `denied`. `.everyone` lets everyone in, for a program that means to. A rule of the program's own is written as:
+Nobody can enter unless you allow it. `allow` is called for every call into the name, starting with the call that enters (`@enter`), with the caller's `who` and the name of the action called. When it returns false, the call fails with `denied`. A name exposed without `allow` rejects every visitor with `denied`. `.everyone` accepts everyone; use it when that is what you intend. A custom rule looks like this:
 
 ```swift
 allow: Allow { who, action in who == "alice" || action == "@enter" || action == "hello" }
 ```
 
-Here `alice` may call every action, and anyone else may enter and call `hello`. Entering is a call too, `@enter`: a caller the rule refuses it is not let in, whatever else the rule would let them call. `@describe` is asked about like any other action. `who` is what the medium says about the far side: on a medium that says nothing, such as a pipe, it is empty.
+Here `alice` may call every action, and anyone else may enter and call `hello`. Entering is a call too, `@enter`: a caller whose `@enter` the rule rejects is not accepted, whatever else the rule would allow it to call. `allow` is also called for `@describe`, like any other action. `who` is the sender's identity, as reported by the ether: a `String`, empty if the ether identifies nobody, as on a pipe.
 
 ## Names
 
-A name something is exposed under is an id in the frames: 1 to 36 visible ASCII characters, from `!` to `~`. The core takes no other: for one, `expose` and `enter` throw `failed` and `"<name>" is not an id: an id is 1 to 36 visible ASCII characters, from ! to ~`.
+The name that actions are exposed under is an id in the frames: 1 to 36 visible ASCII characters, from `!` to `~`. The core accepts no other names: for any other name, `expose` and `enter` throw `failed` with the message `"<name>" is not a valid id: an id must be 1 to 36 visible ASCII characters (! to ~)`.
 
-One core exposes up to 4 names at once, and holds up to 16 connections at once, entered and hosted together. When every place is taken, `expose` throws `failed` and `every place is taken: one core exposes 4 names at once`, and `enter` throws `failed` and `every place is taken: one core holds 16 connections at once`. A name that is exposed already makes `expose` throw `failed` and `"<name>" is exposed already`.
+One core can expose up to 4 names and hold up to 16 connections at the same time, counting entered and hosted connections together. When a limit is reached, `expose` throws `failed` with `limit reached: a core can expose at most 4 names`, and `enter` throws `failed` with `limit reached: a core can hold at most 16 connections`. If a name is already exposed, `expose` throws `failed` with `"<name>" is already exposed`.
 
 ## Calls, values and errors
 
-Everything runs on the main actor. A payload and a result are values as Foundation reads JSON: `NSNull`, true and false, numbers, text, lists, and maps with text keys. `nil` is no payload, or no value. What fails throws a `PortalError`: its `code`, a `String`, is `denied`, `unknown`, `failed`, `gone` or `timeout`, and its `message` is what came with it, or empty. An action that throws a `PortalError` with one of these codes ends its call with that code and message; any other code, and anything else it throws, ends the call `failed`. A call to an action that is not there is `unknown`.
+Everything runs on the main actor. Payloads and results are JSON values as Foundation represents them: `NSNull`, true and false, numbers, strings, arrays, and dictionaries with string keys. `nil` means no payload, or no value. A failure is thrown as a `PortalError`: its `code`, a `String`, is `denied`, `unknown`, `failed`, `gone` or `timeout`, and its `message` is the message that came with the error, or empty. If an action throws a `PortalError` with one of these codes, its call ends with that code and message; any other code, and any other error, ends the call with `failed`. A call to an action that does not exist fails with `unknown`.
 
-An action exposed under a name is an `Action`: `(Any?, Visitor) async throws -> Any?`, on the main actor. An action a visitor brings is a `VisitorAction`: `(Any?) async throws -> Any?`. `expose` takes its actions as an `Actions`, and `enter` as a `VisitorActions`. Each is written in place as a dictionary literal, as above, or kept in a variable and filled by name:
+An action exposed under a name is an `Action`: `(Any?, Visitor) async throws -> Any?`, on the main actor. An action that a visitor provides is a `VisitorAction`: `(Any?) async throws -> Any?`. `expose` takes its actions as `Actions`, and `enter` as `VisitorActions`. You can write either one inline as a dictionary literal, as above, or keep it in a variable and set its actions by name:
 
 ```swift
 var actions: Actions = [:]
@@ -83,38 +83,53 @@ actions["hello"] = { _, visitor in "hello, \(visitor.who)" }
 try home.expose("greeter", over: medium, allow: .everyone, actions: actions)
 ```
 
-A name set to `nil` has its action taken out.
+Setting a name to `nil` removes its action.
 
-A call waits for its answer for as long as its connection lives: the core says it again until the other side confirms it, through lost frames and a medium that drops and comes back, and the other side runs it once. A call that waits when its connection ends throws `gone`. `call(_:_:timeout:)` takes a wait of the caller's own: when it runs out, the call throws `timeout`, and it is not taken back: it may still arrive and run, and its answer is dropped. `enter` waits 10 seconds unless it is given another `timeout`, and when it gives up it leaves, so that nothing of it stays on the other side.
+A call waits for its reply for as long as its connection is open. The core resends the call until the other side acknowledges it, through lost frames and through a medium that drops out and comes back, and the other side runs it once. A call that is still waiting when its connection ends throws `gone`. `call(_:_:timeout:)` takes an optional timeout, local to the caller: when it expires, the call throws `timeout`, but the call is not cancelled. It may still arrive and run, and its reply is then dropped. `enter` waits 10 seconds unless you pass another `timeout`; when it gives up, it leaves, so that the other side does not keep the connection.
 
 ## The two sides
 
-`enter(_:over:actions:timeout:onClose:)` brings `actions` for the host to call back, each handed the payload. `onClose`, handed a `PortalError`, is told when the connection ends by anything but the visitor's own `close()`. The `over` of a `HostSide` says why it ended, and is nil while it stands.
+`enter(_:over:actions:timeout:onClose:)` enters a name over the ether passed as `over:`. Its `actions` are for the host to call back, and each is called with the payload of the call. `onClose` is called with a `PortalError` when the connection ends for any reason other than the visitor calling `close()`. The `over` property of a `HostSide` is not an ether: it holds the reason the connection ended, and is nil while the connection is open.
 
-`expose(_:over:description:type:allow:actions:onOpen:onClose:)` makes a `Visitor` of each far side that enters. `visitor.name` is the name it entered, `visitor.who` what the medium says about it, `visitor.call` calls an action it brought, and `visitor.close()` ends the visit. `onOpen` is told when a visitor has come in, and `onClose`, handed the `Visitor` and a `PortalError`, when one is gone by anything but a `close()` or an `unexpose` of this side's; a call to a visitor who is gone fails at once. `unexpose(_:)` takes the name back: its visitors get the ended frame, and so does a far side that was let in and has not come in yet. A visitor who goes away without leaving is not seen to go: its visit stands until the core needs its place for another.
+`expose(_:over:description:type:allow:actions:onOpen:onClose:)` exposes a name over the medium passed as `over:`, and creates a `Visitor` for each program that enters, once its connection opens:
 
-The core answers `@describe` itself: `{ "id": "greeter", "description": "...", "actions": {} }`, with the description given to `expose`, or an empty one. It lists no actions. Given a `type`, such as `env`, it says the type too.
+- `visitor.name` is the name the visitor entered.
+- `visitor.who` is the visitor's identity, as reported by the ether.
+- `visitor.call` calls an action that the visitor provided. A call to a visitor whose connection has ended fails immediately.
+- `visitor.close()` ends the visit.
 
-A core attaches an ether at the first `enter` over it, and detaches it when nothing of the core's is on it any more. `core.detach(ether)` drops an ether at once: every connection on it ends with `gone`. A name is exposed over a medium of many far sides, each on an ether of its own: the core attaches the ether of a far side when a frame of it arrives, and keeps it from the frame that lets the far side in, while its visit stands. A far side that was let in and sends nothing more is let go after 8 seconds. A far side on any other ether the core has attached may enter a name it exposes too. While an ether is attached or a name is exposed, the core says again once a second what the other side has not confirmed.
+`onOpen` is called when a visitor's connection opens. `onClose` is called with the `Visitor` and a `PortalError` when a visitor's connection ends for any reason other than this side calling `close()` or `unexpose`. `unexpose(_:)` removes the name and ends the connection of each visitor, and of any peer that was accepted but has not opened its connection yet: each of them receives the ended frame. A visitor that goes away without leaving is not noticed: its visit stays open until the core needs its slot for another visitor.
 
-A core lives while a variable holds it, or while a connection of its stands. One that nothing holds is gone at once, and so is what it exposed: `try PortalsCore().expose(...)` leaves nothing exposed.
+The core replies to `@describe` itself, with `{ "id": "greeter", "description": "...", "actions": {} }`, where the description is the one passed to `expose`, or an empty one. It lists no actions. If `expose` was given a `type`, such as `env`, the reply includes the type too.
+
+A core attaches an ether at the first `enter` over it, and detaches it when the core no longer uses it. `core.detach(ether)` drops an ether immediately: every connection on it ends with `gone`.
+
+A name is exposed over a medium that serves many peers, each with its own ether:
+
+- The core attaches a peer's ether when a frame from that peer arrives, and keeps it attached from the frame that accepts the peer until its visit ends.
+- If a peer is accepted but then sends nothing more, the core detaches its ether after 8 seconds.
+- A program on any other ether that the core has attached can also enter a name that the core exposes.
+
+While an ether is attached or a name is exposed, the core resends, once a second, the entries that the other side of each connection has not acknowledged.
+
+A core stays alive while a variable holds it, or while one of its connections is open. A core that nothing holds is deallocated immediately, and so is everything it exposed: `try PortalsCore().expose(...)` leaves nothing exposed.
 
 ## The ethers
 
-| Ether | What it reaches | Product |
+| Ether | Connects to | Product |
 | --- | --- | --- |
 | `PipeEther(toProgram:fromProgram:)` | A program on this computer, over two named pipes | `CeilPortals` |
-| `ProgramEther(command:arguments:environment:)` | A program this side starts, such as `ssh`, over its standard input and output. On a Mac only | `CeilPortals` |
-| `StdioEther()` | The program that started this one, over this program's own standard input and output: an ether, and a medium to expose over. On a Mac only | `CeilPortals` |
+| `ProgramEther(command:arguments:environment:)` | A program this side starts, such as `ssh`, over its standard input and output. Mac only | `CeilPortals` |
+| `StdioEther()` | The program that started this one, over this program's own standard input and output. It is both an ether and a medium to expose over. Mac only | `CeilPortals` |
 | `UsbEther(port:)` | A device on a USB serial port | `CeilPortals` |
-| `LocalMedium` | Cores in one program: a medium to expose over, and `ether(who:)`, an ether of it for each core that enters | `CeilPortals` |
+| `LocalMedium` | Cores in one program: a medium to expose over, and `ether(who:)`, which returns an ether of the medium for each core that enters | `CeilPortals` |
 | `BleEther(name:)` | A device over Bluetooth LE | `CeilPortalsBle` |
 
 ### The pipe
 
-Each frame goes behind its length in two bytes, high byte first. The program is started first, reading `<base>.in` and writing `<base>.out`, for example `program < sensor.in > sensor.out`: its shell waits until `PipeEther` opens the two, which it does when the core attaches it. When nothing reads `<base>.in` yet, `enter` throws `gone`. When the program ends, every connection on the ether ends with `gone` and the reason, told to its `onClose`.
+Each frame is prefixed with its length as a 2-byte big-endian integer. Start the program first, reading `<base>.in` and writing `<base>.out`, for example `program < sensor.in > sensor.out`: its shell waits until `PipeEther` opens both pipes, which it does when the core attaches it. If nothing reads `<base>.in` yet, `enter` throws `gone`. When the program ends, every connection on the ether ends with `gone` and the reason, which is passed to its `onClose`.
 
-On macOS, `poll()` never says that the writer of a named pipe left. A program that waits in `poll()` before it reads would not see the visitor go: give it its input through `cat`, as in `cat sensor.in | program > sensor.out`.
+On macOS, `poll()` never reports that the writer of a named pipe has closed it. A program that waits in `poll()` before it reads would not notice the visitor leave: give it its input through `cat` instead, as in `cat sensor.in | program > sensor.out`.
 
 ### A program this side starts
 
@@ -123,9 +138,15 @@ let ether = ProgramEther(command: "/usr/bin/ssh", arguments: ["-T", "you@host", 
 let greeter = try await core.enter("greeter", over: ether, timeout: .seconds(20))
 ```
 
-Here the program is `ssh`, which runs the `greeter` on another computer and carries its standard input and output.
+Here the program is `ssh`, which runs `greeter` on another computer and forwards its standard input and output.
 
-`command` is the program's path, such as `/usr/bin/ssh`, or a name with no `/` in it, such as `ssh`, which is looked for in the `PATH` the program gets: the one `environment` gives, else the app's own. On a Mac, `ProgramEther` starts the program when the core attaches it, and speaks to it over the program's standard input and output with the frames of the pipe: each behind its length in two bytes, high byte first. The program writes nothing else on its standard output. When the core detaches the ether, the program's input ends, and a program that does not end with it is ended half a second later. Each line the program writes on its standard error is written on this program's standard error as it comes. When the program ends by itself, every connection on the ether ends with `gone` and the last of those lines that is not blank, or `the program went away` when it wrote none. A program that cannot be started makes `enter` throw `failed`: for a name that is not in `PATH`, with `<command> could not be started: it is not in PATH`. Given `environment`, the program starts with the app's own environment plus the variables given, which win; given none, it inherits the app's environment as it is.
+- `command` is the program's path, such as `/usr/bin/ssh`, or a name without a `/`, such as `ssh`, which is looked up in the `PATH` that the program gets: the one in `environment` if it sets one, otherwise your app's own.
+- On a Mac, `ProgramEther` starts the program when the core attaches the ether, and talks to it over the program's standard input and output, using the same framing as `PipeEther`: each frame is prefixed with its length as a 2-byte big-endian integer. The program must not write anything else to its standard output.
+- When the core detaches the ether, the program's standard input is closed, and a program that does not exit then is terminated half a second later.
+- Each line the program writes to its standard error is written to your app's standard error as it arrives.
+- When the program exits on its own, every connection on the ether ends with `gone` and the last non-blank line the program wrote to its standard error, or `the other end closed` if it wrote none.
+- If the program cannot be started, `enter` throws `failed`. For a name that is not in `PATH`, the message is `<command> could not be started: it is not in PATH`.
+- If you pass `environment`, the program starts with your app's own environment plus the variables you pass, which take precedence. Without it, the program inherits your app's environment unchanged.
 
 ### The program that started this one
 
@@ -138,9 +159,12 @@ try core.expose("greeter", over: parent, allow: .everyone, actions: ["hello": { 
 await parent.ended()
 ```
 
-This is a whole program. Another program starts it and talks to it over its standard input and output: `ProgramEther` does, and so does the stream ether of the portals libraries in C and Rust. `StdioEther` carries the frames of the pipe over this program's own standard input and output. It is a medium, so the program that started this one can enter what this one exposes, and an ether, so this one can enter what that one exposes. A program makes one.
+This is a complete program. Another program starts it and talks to it over its standard input and output, as `ProgramEther` and the stream ether of the portals libraries in C and Rust do. `StdioEther` carries frames over this program's own standard input and output, using the same framing as `PipeEther`. It is a medium, so that the program that started this one can enter what this one exposes, and an ether, so that this program can enter what that one exposes. Create only one `StdioEther` per program.
 
-From the first `expose` or `enter` over it, or from `ended()` where that comes first, standard output carries frames and nothing else: what the program writes there itself, such as with `print`, goes to its standard error, a line at a time. When a visit ends, both streams stay, and another visit can begin. `ended()` returns once standard input has ended, that is once whoever started the program let it go, and at once when it has ended already. Then every connection on it ends with `gone` and `the standard input ended`, and the names exposed over it are taken back.
+- From the first `expose` or `enter` over it, or from the first call to `ended()` if that comes earlier, standard output carries frames and nothing else. Anything your code writes there, for example with `print`, goes to standard error instead, one line at a time.
+- When a visit ends, both streams stay open, and another visit can begin.
+- `ended()` returns once standard input has ended, that is, once whoever started the program has closed it. If standard input has already ended, `ended()` returns immediately.
+- When standard input ends, every connection on the ether ends with `gone` and `the standard input ended`, and the core unexposes the names exposed over it.
 
 ### USB serial
 
@@ -148,7 +172,7 @@ From the first `expose` or `enter` over it, or from `ended()` where that comes f
 let sensor = try await core.enter("sensor", over: UsbEther(port: "usbmodem"))
 ```
 
-`port` is a path such as `/dev/cu.usbmodem1101`, or the beginning of a port's name in `/dev` after `cu.`: the first port that matches is opened, in raw mode, when the core attaches the ether. When none matches, `enter` throws `failed` and `no USB port named <port> was found: is the device plugged in?`. The frames travel as over the pipe, and nothing else may be written on the port. When the device goes away, every connection on the ether ends with `gone`, told to its `onClose`.
+`port` is a path such as `/dev/cu.usbmodem1101`, or the beginning of a port's name in `/dev` after `cu.`: the first port that matches is opened, in raw mode, when the core attaches the ether. If none matches, `enter` throws `failed` with `no USB port named <port> was found: is the device plugged in?`. It uses the same framing as `PipeEther`, and the port must carry nothing else. When the device is disconnected, every connection on the ether ends with `gone`, which is passed to its `onClose`.
 
 ### Bluetooth LE
 
@@ -158,35 +182,45 @@ import CeilPortalsBle
 let lamp = try await core.enter("lamp", over: BleEther(name: "Lamp"), timeout: .seconds(20))
 ```
 
-`name` is the name the device advertises, or the beginning of it. When the core attaches the ether, the ether looks for the device: while Bluetooth is on, it scans, takes the first device whose advertised name begins with `name`, connects, and subscribes to the device's portals service. Give `enter` time for that. A frame that leaves before the device is ready is dropped, and the core says it again within a second.
+`name` is the name the device advertises, or the beginning of it. When the core attaches the ether, the ether looks for the device: while Bluetooth is on, it scans, picks the first device whose advertised name begins with `name`, connects, and subscribes to the device's portals service. Give `enter` enough time for this. A frame sent before the device is ready is dropped, and the core resends it within a second.
 
-The device has one primary service, `7cbf0001-c9bd-463f-8789-e53d718f0ac1`, with two characteristics: `7cbf0002-c9bd-463f-8789-e53d718f0ac1`, which the ether writes to without response, and `7cbf0003-c9bd-463f-8789-e53d718f0ac1`, which notifies. A frame travels as packets, each one write or one notification of at most what the connection carries at a time: a first byte, then bytes of the frame. In the first byte, bit `0x80` says that the frame ends with this packet, and the low seven bits are the packet's place in the frame, from 0. A frame takes at most 128 packets, so on a connection that carries 20 bytes at a time the largest frame is 2,432 bytes. A frame that arrives may be up to 65,536 bytes. `BlePackets.cut` and `BleJoined` are these rules, with no Bluetooth in them.
+The device has one primary service, `7cbf0001-c9bd-463f-8789-e53d718f0ac1`, with two characteristics: `7cbf0002-c9bd-463f-8789-e53d718f0ac1`, which the ether writes to without response, and `7cbf0003-c9bd-463f-8789-e53d718f0ac1`, which notifies. A frame travels as packets. Each packet is one write or one notification, no longer than the connection carries at a time, and consists of a first byte followed by bytes of the frame. In the first byte, bit `0x80` marks the packet that ends the frame, and the low seven bits are the packet's position in the frame, counting from 0. A frame is split into at most 128 packets, so on a connection that carries 20 bytes at a time, the largest frame is 2,432 bytes. A frame that arrives can be up to 65,536 bytes. `BlePackets.cut` and `BleJoined` implement these rules, with no Bluetooth code.
 
-When the medium ends, every connection on the ether ends with `gone` and one of these reasons, told to its `onClose`, or thrown by an `enter` that waits:
+When the medium ends, every connection on the ether ends with `gone` and one of these reasons, which is passed to its `onClose`, or thrown by an `enter` that is still waiting:
 
 - `Bluetooth is off`
 - `this app is not allowed to use Bluetooth`
-- `there is no Bluetooth here`
-- `no Bluetooth device named "<name>" was found`, after 15 seconds of looking
+- `Bluetooth is not supported on this device`
+- `no Bluetooth device named "<name>" was found`, after 15 seconds of scanning
 - `could not connect to "<name>"`
 - `"<name>" has no portals service`
 - `the Bluetooth connection ended`
 
-When the core detaches the ether, what waits to be written still leaves, and the connection is cancelled 200 ms later. An app that uses `BleEther` needs `NSBluetoothAlwaysUsageDescription` in its `Info.plist`.
+When the core detaches the ether, packets waiting to be written are still sent, and the connection is cancelled 200 ms later. An app that uses `BleEther` must have `NSBluetoothAlwaysUsageDescription` in its `Info.plist`.
 
 ### A medium in memory
 
-`LocalMedium` joins cores in one program, for trying portals out and for tests: one core exposes over the medium, and each other enters over `medium.ether(who:)`, an ether of it of its own. The medium says the far side of that ether is `who`. A frame arrives a turn later, on the main actor.
+`LocalMedium` connects cores in one program, for trying portals out and for tests: one core exposes over the medium, and each of the others enters over its own ether from `medium.ether(who:)`. The core that exposes over the medium gets the `who` passed to `ether(who:)` as the sender's identity. A frame arrives one main-queue turn later, on the main actor.
 
-### An ether or a medium of your own
+### A custom ether or medium
 
-An ether conforms to `PortalsEther`: `attach` starts its medium and is told where the frames that arrive go and what to call when the medium ends by itself, `send` carries one frame out, and `detach` lets the medium go once what was sent before has left. `who` is what the medium says about the far side, or empty. An empty frame handed on as one that arrived makes every connection on the ether say where it stands, also one with nothing to be confirmed: a medium that may have lost what was said hands one when it is back.
+An ether conforms to `PortalsEther`:
 
-A medium of many far sides, which names are exposed over, conforms to `PortalsMedium`: `host` is told where a frame goes that a far side sends while its ether is not attached, with that far side's ether, and what to call when the medium ends by itself: then every name exposed over it is taken back. `unhost` ends that.
+- `attach` starts its medium. It is given `receive`, which receives the frames that arrive, and `ended`, to call when the medium ends on its own.
+- `send` sends one frame.
+- `detach` releases the medium once the frames sent before it have left.
+- `who` is the sender's identity, as reported by the ether, or empty if the ether identifies nobody.
+
+Passing an empty frame to `receive`, as if it had arrived, makes every connection on the ether send its state, even a connection with no unacknowledged entries. A medium that may have lost frames passes one when it is back.
+
+A medium that serves many peers, and that names are exposed over, conforms to `PortalsMedium`:
+
+- `host` is given `arrived`, which receives each frame that a peer sends while the peer's ether is not attached, together with that ether, and `ended`, to call when the medium ends on its own. When `ended` is called, the core unexposes every name exposed over the medium.
+- `unhost` stops hosting.
 
 ```swift
 @MainActor public protocol PortalsEther: AnyObject {
-  var who: String { get }  // empty when the ether leaves it out
+  var who: String { get }  // empty if the ether does not implement it
   func attach(
     receive: @escaping @MainActor @Sendable ([UInt8]) -> Void, ended: @escaping @MainActor @Sendable (String) -> Void
   ) throws
@@ -205,58 +239,76 @@ A medium of many far sides, which names are exposed over, conforms to `PortalsMe
 
 ## An env
 
-An env is the standard type of what is exposed: it has a schema, and it is read with `get`, written with `set` and called with `call`, each by path, a list of names. It says `type: "env"` when it describes itself. This package has no helper for it: a program calls the four actions itself, `try await thermostat.call("schema")`, `try await thermostat.call("get", ["target"])`, `try await thermostat.call("set", [["target"], 22])`, and exposes one by exposing them, with `type: "env"`. The schema's shape and the rules of the four actions are in [the env README of the C library](https://github.com/ceil-portals/portals-c/blob/main/env/README.md).
+An env is the standard type that a name can be exposed with: it has a schema, and it is read with `get`, written with `set` and called with `call`, each by path, a list of names. Its reply to `@describe` includes `type: "env"`. This package has no helper for envs: you call the four actions yourself, such as `try await thermostat.call("schema")`, `try await thermostat.call("get", ["target"])` and `try await thermostat.call("set", [["target"], 22])`, and you expose an env by exposing those actions, with `type: "env"`. The schema's shape and the rules of the four actions are in [the env README of the C library](https://github.com/ceil-portals/portals-c/blob/main/env/README.md).
 
 ## The limits
 
-The package builds the core with these. They are fixed in its build: a program that uses the package cannot change them.
+The package builds the core with these limits. They are fixed at build time: your code cannot change them.
 
 | Limit | Value |
 | --- | --- |
-| Names one core exposes at once | 4 |
-| Connections at once, entered and hosted together | 16 |
+| Names one core exposes at the same time | 4 |
+| Connections at the same time, entered and hosted together | 16 |
 | The largest frame the core sends | 16,384 bytes |
-| Calls and replies not confirmed yet, per connection | 16,384 bytes |
+| Unacknowledged calls and replies, per connection | 16,384 bytes |
 | The longest visitor id the core holds | 36 bytes |
-| A visitor heard from in none of the last 8 seconds is quiet, and gives its place to a new visitor when every place is taken | 8 seconds |
+| A visitor not heard from in the last 8 seconds is quiet, and gives up its slot to a new visitor when all slots are taken | 8 seconds |
 
-One payload or result has to fit one frame: a little under 16,384 bytes. A call that finds no room among its connection's calls and replies not confirmed yet throws `failed` and `the call could not be queued` at once: it does not wait for room. An answer that finds no room there does wait: the core keeps it, and says it once the other side has confirmed what was there before it. An answer whose connection ends first is dropped.
+A payload or result must fit in one frame: a little under 16,384 bytes. A call that does not fit in its connection's queue of unacknowledged calls and replies throws `failed` with `the call could not be queued` immediately: it does not wait for space. A reply that does not fit there does wait: the core keeps it, and sends it once the other side has acknowledged the entries queued before it. A reply whose connection ends first is dropped.
 
 ## Platforms
 
-macOS 14 and later, and iOS 17 and later, on the iPhone and the iPad. `ProgramEther` and `StdioEther` are on the Mac only.
+macOS 14 and later, and iOS 17 and later, on the iPhone and the iPad. `ProgramEther` and `StdioEther` are available on the Mac only.
 
 ## The C files
 
-`portals-c` is the C library's repository, a git submodule. The package builds the portals core from its `core/src`: `portals.h`, `portals.c` and `cbor.c`, as they are there. `cbor.c` is the core's packager: it writes frames as CBOR, so the other side of a connection packs them the same way. `Sources/CPortals` holds `shim.c`, which makes a core for Swift with this package's table: frames leave through the ether of their link, and `allow` is the one the name was exposed with. Swift holds a pointer to the core and never looks inside it.
+`portals-c` is the C library's repository, a git submodule. The package builds the portals core from its `core/src`: `portals.h`, `portals.c` and `cbor.c`, unchanged. `cbor.c` is the core's packager, the code that packs frames into bytes and unpacks them. It packs frames as CBOR, so the other side of a connection must pack them the same way. `Sources/CPortals` holds `shim.c`, which creates a core for Swift with this package's function table: frames are sent through the ether of their link, and `allow` is the rule the name was exposed with. Swift holds a pointer to the core and never reads its fields.
 
 ## Try it
 
-`CeilPortalsTry` starts a program that speaks on its standard input and output, enters a name it exposes, and prints one line for each thing it asks:
+`CeilPortalsTry` starts a program that talks over its standard input and output, enters a name the program exposes, and prints one line for each request it makes:
 
 ```sh
 swift run CeilPortalsTry --run greeter /path/to/greeter
 ```
 
-With the `greeter` of [the C library's README](https://github.com/ceil-portals/portals-c#readme), built, it prints what `@describe` comes to, and then what each action the host says it has comes to, called with no payload:
+With the `greeter` from [the C library's README](https://github.com/ceil-portals/portals-c#readme), once built, it prints the result of `@describe`, then the result of each action that the host lists, called with no payload:
 
 ```
 @describe: {"actions":{"hello":{}},"description":"says hello","id":"greeter"}
 hello: "hello"
 ```
 
-`swift run CeilPortalsTry <base> [name]` does the same over two named pipes, with a program that was started first and reads `<base>.in` and writes `<base>.out`. The name it enters is the last part of the path, or the word given after it. The program of `--run` is a path, or a name looked for in `PATH`. `--help` or `-h` prints how the try program is used.
+`swift run CeilPortalsTry <base> [name]` does the same over two named pipes, with a program that was started first and reads `<base>.in` and writes `<base>.out`. The name it enters is the last component of the path, or the argument given after it. The program given to `--run` is a path, or a name looked up in `PATH`. `--help` or `-h` prints the usage.
 
-For an env, such as the `thermostat` of the C library's README, the try program prints, after `@describe`, one line each: the `schema`; `get []`, every value; a `get` of each property in the schema but the functions; a `set` of the first writable number to one more than it holds, and a `get` of it again; a `set` of the first value that is not writable, to the value it holds (`denied`); a `get` of `["nothing"]` (`unknown`); a `set` of 1 on the first property that holds properties (`denied`); a `call` of the first function with 1, and a `get` of it (`denied`); and a `call` of the first value (`denied`). It exits with 0 when every answer is the one expected, and with 1 otherwise.
+For an env, such as the `thermostat` from the C library's README, `CeilPortalsTry` prints one line for each of these requests, after `@describe`. A code in parentheses is the error that the request is expected to fail with.
 
-## Check it
+1. The `schema`.
+2. `get []`, which returns every value.
+3. A `get` of each property in the schema, except the functions.
+4. A `set` of the first writable number to one more than its value, then a `get` of it again.
+5. A `set` of the first value that is not writable, to the value it has (`denied`).
+6. A `get` of `["nothing"]` (`unknown`).
+7. A `set` of 1 on the first property that contains properties (`denied`).
+8. A `call` of the first function with 1, then a `get` of it (`denied`).
+9. A `call` of the first value (`denied`).
+
+It exits with 0 when every reply is the expected one, and with 1 otherwise.
+
+## Testing
 
 ```sh
 swift run CeilPortalsChecks
 swift test
 ```
 
-`CeilPortalsChecks` checks the packet rules of the Bluetooth ether against the cases of the C library, `portals-c/ether-ble/conformance/packets.json`, the Swift face of the core, two cores in one program over a medium in memory, and the ethers of programs: a program started by its name in `PATH`, and this program started again by itself, which exposes over `StdioEther` and whose standard error is passed on, and once more as a program that only waits for its standard input to end. It prints one line for each check and a last line with the count, and exits with 1 when a check is wrong. `swift test` runs the tests of the Swift face. They use XCTest, which comes with Xcode and not with the Command Line Tools alone. Where `swift` uses the Command Line Tools, `swift test` stops with `unable to resolve module dependency: 'XCTest'`, and this runs the tests with Xcode's tools:
+`CeilPortalsChecks` tests:
+
+- the packet rules of the Bluetooth ether, against the test cases of the C library in `portals-c/ether-ble/conformance/packets.json`;
+- the core's Swift API, with two cores in one program over an in-memory medium;
+- the ethers for programs: a program started by its name in `PATH`; another copy of this program, which this one starts, exposing over `StdioEther`, with its standard error forwarded; and one more copy that only waits for its standard input to end.
+
+It prints one line for each check and a final line with the count, and exits with 1 if a check fails. `swift test` runs the tests of the Swift API. They use XCTest, which comes with Xcode but not with the Command Line Tools alone. If `swift` uses the Command Line Tools, `swift test` fails with `unable to resolve module dependency: 'XCTest'`; this command runs the tests with Xcode's tools instead:
 
 ```sh
 DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift test
@@ -264,6 +316,6 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift test
 
 ## Licence
 
-MIT, in [LICENSE](LICENSE). Every source file says so in its first two lines.
+MIT, see [LICENSE](LICENSE). Every source file states this in its first two lines.
 
-The licence does not give the name CEIL Portals, a trademark of ceil.dev. [The paradigm's `TRADEMARK.md`](https://github.com/ceil-portals/portals-paradigm/blob/main/TRADEMARK.md) says when a program may say it complies with CEIL Portals.
+The licence does not grant the right to use the name CEIL Portals, a trademark of ceil.dev. [The paradigm's `TRADEMARK.md`](https://github.com/ceil-portals/portals-paradigm/blob/main/TRADEMARK.md) explains when a program may state that it complies with CEIL Portals.
