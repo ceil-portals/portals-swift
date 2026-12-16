@@ -161,19 +161,19 @@ import XCTest
 }
 
 /// A value as one line of JSON, with sorted keys, or "nothing" for no value.
-private func json(_ value: Any?) -> String {
+func json(_ value: Any?) -> String {
   guard let value else { return "nothing" }
   let data = try? JSONSerialization.data(withJSONObject: value, options: [.fragmentsAllowed, .sortedKeys])
   return data.map { String(decoding: $0, as: UTF8.self) } ?? "\(value)"
 }
 
 /// The outcome of a call: its value as JSON, or the error it threw.
-@MainActor private func outcome(_ call: () async throws -> Any?) async -> String {
+@MainActor func outcome(_ call: () async throws -> Any?) async -> String {
   do { return json(try await call()) } catch { return "\(error)" }
 }
 
 /// Waits until `done` returns true, for at most five seconds.
-@MainActor private func until(_ done: () -> Bool) async {
+@MainActor func until(_ done: () -> Bool) async {
   let start = Date()
   while !done() && Date().timeIntervalSince(start) < 5 { try? await Task.sleep(for: .milliseconds(10)) }
 }

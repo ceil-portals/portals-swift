@@ -6,14 +6,14 @@ Portals lets one compute environment reach another: a browser page, a server, a 
 
 | Product | Contents |
 | --- | --- |
-| `CeilPortals` | The core, `PortalsCore`; the values a call carries; an in-memory medium; and the ethers that need only Foundation: over two named pipes, to a program this side starts, to the program that started this one, and over a USB serial port |
+| `CeilPortals` | The core, `PortalsCore`; the values a call carries; an in-memory medium; the ethers that need only Foundation: over two named pipes, to a program this side starts, to the program that started this one, over a USB serial port, and to a portal over HTTP; and `JsonPackager`, which converts frames to and from JSON text for a custom ether |
 | `CeilPortalsBle` | The Bluetooth LE ether. It is a separate product, so that an app that does not use Bluetooth does not link CoreBluetooth |
 
 Add the package to your `Package.swift`, and the products you use to your target:
 
 ```swift
 dependencies: [
-  .package(url: "https://github.com/ceil-portals/portals-swift", from: "0.1.0")
+  .package(url: "https://github.com/ceil-portals/portals-swift", from: "0.1.2")
 ],
 targets: [
   .target(name: "MyApp", dependencies: [.product(name: "CeilPortals", package: "portals-swift")])
@@ -122,6 +122,7 @@ A core stays alive while a variable holds it, or while one of its connections is
 | `ProgramEther(command:arguments:environment:)` | A program this side starts, such as `ssh`, over its standard input and output. Mac only | `CeilPortals` |
 | `StdioEther()` | The program that started this one, over this program's own standard input and output. It is both an ether and a medium to expose over. Mac only | `CeilPortals` |
 | `UsbEther(port:)` | A device on a USB serial port | `CeilPortals` |
+| `HttpEther(url:token:session:)` | A portal over HTTP. This side is always the visitor | `CeilPortals` |
 | `LocalMedium` | Cores in one program: a medium to expose over, and `ether(who:)`, which returns an ether of the medium for each core that enters | `CeilPortals` |
 | `BleEther(name:)` | A device over Bluetooth LE | `CeilPortalsBle` |
 
@@ -173,6 +174,30 @@ let sensor = try await core.enter("sensor", over: UsbEther(port: "usbmodem"))
 ```
 
 `port` is a path such as `/dev/cu.usbmodem1101`, or the beginning of a port's name in `/dev` after `cu.`: the first port that matches is opened, in raw mode, when the core attaches the ether. If none matches, `enter` throws `failed` with `no USB port named <port> was found: is the device plugged in?`. It uses the same framing as `PipeEther`, and the port must carry nothing else. When the device is disconnected, every connection on the ether ends with `gone`, which is passed to its `onClose`.
+
+### HTTP
+
+```swift
+let ether = HttpEther(
+  url: URL(string: "https://example.com/portal")!, token: { ProcessInfo.processInfo.environment["PORTALS_TOKEN"] })
+let thermostat = try await core.enter("thermostat", over: ether)
+print(try await thermostat.call("get", ["target"]) ?? "nothing")
+thermostat.close()
+```
+
+`HttpEther` connects to a portal over HTTP, as defined by [the "Over HTTP" section of the paradigm](https://github.com/ceil-portals/portals-paradigm#over-http). Such a portal is, for example, a server built with the portals library for TypeScript. The portal is always the host: you enter the names that it exposes, and the portal can call your actions only in its responses.
+
+- Each frame is sent as the body of one `POST` request to the portal's address, as JSON text, with `Content-Type: application/json`. The body of a `2xx` response is one frame, or empty. At most 1,048,576 bytes of it are read: a longer body is discarded, and the response is then handled like a response with an empty body. The body of any other response is not read.
+- `token` is called before every request, and the value that it returns is sent as `Authorization: Bearer <token>`. If it returns nil, or if you pass no `token`, the request has no `Authorization` header.
+- The token is sent only to the portal's address: redirects are never followed, and a request that gets a redirect response fails.
+- `401`, `403` or `404` means that the portal rejects this client. The ether sends no further requests, and every connection on it ends with `gone` and a message that includes the status, such as `the portal rejects this client: HTTP 401`. That error is passed to the connection's `onClose`, or thrown by an `enter` that is still waiting.
+- A request also fails if its response has any other status that is not `2xx`, or if no response arrives. The connection's newest frame is then sent again 1 second later, and a frame that the core sends in the meantime waits until then.
+- A frame from the portal arrives only in a response, so the ether polls. Each connection, identified by the `from` and `to` of its frames, has at most one request in flight. 1 second after a connection's last response, if no frame is waiting, its newest frame is sent again. The request timeout is 90 seconds, which allows a portal to hold a request open for up to 60 seconds until it has something to send (long polling).
+- A frame that carries entries (calls or replies) is sent immediately: it replaces the connection's in-flight request, which is cancelled. No entry is lost, because the newest frame carries every entry that is not acknowledged yet, and the portal resends the entries that this side has not acknowledged. A frame that only acknowledges entries waits for the response to the in-flight request, and is replaced by a newer frame if the core sends one while it waits. A frame that is identical to the in-flight one is not sent again.
+- The ended frame is sent immediately, and is resent only while its request fails. A connection is polled until its ended frame has been sent, or until a response carries the ended frame.
+- When the core detaches the ether, the frames that were already passed to it are still sent, and every other request is cancelled.
+
+`session` is the `URLSession` that sends the requests. The default is `URLSession.shared`.
 
 ### Bluetooth LE
 
@@ -237,6 +262,25 @@ A medium that serves many peers, and that names are exposed over, conforms to `P
 }
 ```
 
+### Frames as JSON text
+
+The core reads and writes every frame as bytes, in the paradigm's CBOR form. A custom ether whose medium carries text, such as a WebSocket, can carry the paradigm's JSON text instead. `JsonPackager` converts between the two forms, and `HttpEther` uses it as well:
+
+- `JsonPackager.pack(frame)` packs a frame that was passed to `send` into JSON text, and returns a `String`. It returns nil if the frame has no JSON form. Do not send such a frame.
+- `JsonPackager.unpack(text)` unpacks received text into the frame to pass to `receive`. It returns nil if the text is not a frame. Drop such text.
+
+```swift
+func send(_ frame: [UInt8]) {
+  guard let text = JsonPackager.pack(frame) else { return }
+  socket.send(.string(text)) { _ in }
+}
+
+// For each text message that arrives:
+if let frame = JsonPackager.unpack(text) { receive(frame) }
+```
+
+A reply whose payload has no JSON form, such as a map whose keys are not strings, is packed as the error `failed`, with the message `the value has no JSON form`. Text that is a frame with a part that cannot be read, such as a `sync` that is not a number, still unpacks, so that the core applies the paradigm's rules to that part. Both functions are safe to call from any thread.
+
 ## An env
 
 An env is the standard type that a name can be exposed with: it has a schema, and it is read with `get`, written with `set` and called with `call`, each by path, a list of names. Its reply to `@describe` includes `type: "env"`. This package has no helper for envs: you call the four actions yourself, such as `try await thermostat.call("schema")`, `try await thermostat.call("get", ["target"])` and `try await thermostat.call("set", [["target"], 22])`, and you expose an env by exposing those actions, with `type: "env"`. The schema's shape and the rules of the four actions are in [the env README of the C library](https://github.com/ceil-portals/portals-c/blob/main/env/README.md).
@@ -262,7 +306,7 @@ macOS 14 and later, and iOS 17 and later, on the iPhone and the iPad. `ProgramEt
 
 ## The C files
 
-`portals-c` is the C library's repository, a git submodule. The package builds the portals core from its `core/src`: `portals.h`, `portals.c` and `cbor.c`, unchanged. `cbor.c` is the core's packager, the code that packs frames into bytes and unpacks them. It packs frames as CBOR, so the other side of a connection must pack them the same way. `Sources/CPortals` holds `shim.c`, which creates a core for Swift with this package's function table: frames are sent through the ether of their link, and `allow` is the rule the name was exposed with. Swift holds a pointer to the core and never reads its fields.
+`portals-c` is the C library's repository, a git submodule. The package builds the portals core from its `core/src` (`portals.h`, `portals.c` and `cbor.c`) and the JSON packager from its `packager-json/src` (`portals_json.h` and `portals_json.c`), all unchanged. `cbor.c` is the core's packager, the code that packs frames into bytes and unpacks them. It packs frames as CBOR, so the other side of a connection must pack them the same way, unless the ether carries frames as JSON text. `portals_json.c` is the JSON packager, which converts a frame between the core's bytes and the paradigm's JSON text, for `JsonPackager` and `HttpEther`. It uses no heap, and also needs `strtod` and `snprintf` from the C library. `Sources/CPortals` holds `shim.c`, which creates a core for Swift with this package's function table: frames are sent through the ether of their link, and `allow` is the rule the name was exposed with. Swift holds a pointer to the core and never reads its fields.
 
 ## Try it
 
@@ -295,6 +339,12 @@ For an env, such as the `thermostat` from the C library's README, `CeilPortalsTr
 
 It exits with 0 when every reply is the expected one, and with 1 otherwise.
 
+`swift run CeilPortalsTry --http <url> <name>` enters a name that the portal at `<url>` exposes over HTTP. It prints the reply to `@describe`, and for an env also its `schema` and the result of `get` with an empty path, each as one line of JSON, and then closes the connection. It exits with 0, or with 1 if entering or a call fails. If the environment variable `PORTALS_TOKEN` is set, its value is sent as the token:
+
+```sh
+PORTALS_TOKEN=<token> swift run CeilPortalsTry --http https://example.com/portal thermostat
+```
+
 ## Testing
 
 ```sh
@@ -308,7 +358,7 @@ swift test
 - the core's Swift API, with two cores in one program over an in-memory medium;
 - the ethers for programs: a program started by its name in `PATH`; another copy of this program, which this one starts, exposing over `StdioEther`, with its standard error forwarded; and one more copy that only waits for its standard input to end.
 
-It prints one line for each check and a final line with the count, and exits with 1 if a check fails. `swift test` runs the tests of the Swift API. They use XCTest, which comes with Xcode but not with the Command Line Tools alone. If `swift` uses the Command Line Tools, `swift test` fails with `unable to resolve module dependency: 'XCTest'`; this command runs the tests with Xcode's tools instead:
+It prints one line for each check and a final line with the count, and exits with 1 if a check fails. `swift test` runs the tests of the Swift API. They include tests of `JsonPackager` against the paradigm's test cases, and tests of `HttpEther` against a portal that runs inside the test process, so no request leaves the process. The paradigm's test cases are read from `examples.txt` in [the paradigm's repository](https://github.com/ceil-portals/portals-paradigm). The tests look for that repository in the folder named by the environment variable `PARADIGM`, or else in a folder named `portals-paradigm` next to this repository. If the file cannot be read, the test fails with a message that includes the path it tried. The tests use XCTest, which comes with Xcode but not with the Command Line Tools alone. If `swift` uses the Command Line Tools, `swift test` fails with `unable to resolve module dependency: 'XCTest'`; this command runs the tests with Xcode's tools instead:
 
 ```sh
 DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift test
