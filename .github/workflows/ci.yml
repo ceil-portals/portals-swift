@@ -17,6 +17,9 @@ jobs:
       - uses: actions/checkout@v7
         with:
           submodules: recursive
+      # The tests are held to the paradigm's cases, which are in a repository of their own.
+      - name: Fetch the paradigm
+        run: git clone --depth 1 https://github.com/ceil-portals/portals-paradigm.git "$RUNNER_TEMP/portals-paradigm"
       - run: swift --version
       - run: swift build
-      - run: swift test
+      - run: PARADIGM="$RUNNER_TEMP/portals-paradigm" swift test

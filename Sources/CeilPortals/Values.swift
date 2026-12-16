@@ -3,11 +3,11 @@
 
 import Foundation
 
-// Values as Foundation reads JSON, and the CBOR bytes a payload carries: null, true and false, whole
-// numbers, other numbers as a 64-bit float, text, lists, and maps with text keys.
+// JSON values as Foundation represents them, and the CBOR bytes a payload carries: null, true and false,
+// integers, other numbers as 64-bit floats, strings, arrays, and maps with string keys.
 
-/// A value as the bytes of a payload. Every number is in its shortest form, as the other side may
-/// compare bytes, and the keys of a map are in order.
+/// Packs a value as the bytes of a payload. Every number is in its shortest form, because the other
+/// side may compare bytes, and the keys of a map are sorted.
 func pack(_ value: Any) throws -> [UInt8] {
   var out: [UInt8] = []
   try write(value, into: &out)
@@ -47,18 +47,19 @@ private func write(_ value: Any, into out: inout [UInt8]) throws {
       try write(item, into: &out)
     }
   default:
-    throw PortalError(code: "failed", message: "a \(type(of: value)) cannot be sent")
+    throw PortalError(code: "failed", message: "a value of type \(type(of: value)) cannot be sent")
   }
 }
 
-/// The bytes of a payload as a value. Also reads a 32-bit float, and a byte string as a list of numbers.
+/// Unpacks the bytes of a payload as a value. It also reads a 32-bit float, and a byte string as an
+/// array of integers.
 func unpack(_ bytes: [UInt8]) throws -> Any {
   var at = 0
   return try read(bytes, &at)
 }
 
 private func read(_ bytes: [UInt8], _ at: inout Int) throws -> Any {
-  let unreadable = PortalError(code: "failed", message: "a payload that cannot be read")
+  let unreadable = PortalError(code: "failed", message: "the payload cannot be read")
   guard at < bytes.count else { throw unreadable }
   let major = bytes[at] >> 5, info = bytes[at] & 31
   at += 1
@@ -69,7 +70,7 @@ private func read(_ bytes: [UInt8], _ at: inout Int) throws -> Any {
     number = bytes[at ..< at + size].reduce(0) { $0 << 8 | UInt64($1) }
     at += size
   }
-  // A length or a count is never more than the bytes that are left.
+  // A length or a count can never exceed the number of bytes left.
   if (2...5).contains(major) && number > UInt64(bytes.count - at) { throw unreadable }
   switch major {
   case 0:

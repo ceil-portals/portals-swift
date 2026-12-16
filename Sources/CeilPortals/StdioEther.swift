@@ -4,16 +4,17 @@
 #if os(macOS)
 import Foundation
 
-/// An ether and a medium to whoever started this program, over the program's own standard input and output: the
-/// frames of `PipeEther`, each behind its length in two bytes, high byte first, read from standard input and written
-/// to standard output. A program exposes names over it, for that one far side to enter, and enters names over it. A
-/// program makes one: two would share its standard input.
+/// An ether and a medium to the program that started the application, over the application's own standard input
+/// and output. Frames are read from standard input and written to standard output, using the same framing as
+/// `PipeEther`: each frame is prefixed with its length as a 2-byte big-endian integer. The application exposes names
+/// over it, for the program that started it to enter, and enters names over it. The application must create only
+/// one: two would share its standard input.
 ///
-/// From the first `attach`, `host` or `ended` on, standard output carries frames and nothing else: what the program
-/// itself writes there, such as with `print`, goes to its standard error, a line at a time. A detach keeps both
-/// streams: a later frame comes to the core that hosts over the medium, when one does, and another visit can begin.
-/// When standard input ends, every connection on it ends with `gone` and `the standard input ended`, and the medium
-/// ends: the core takes back the names exposed over it. `who` is empty.
+/// From the first `attach`, `host` or `ended` on, standard output carries frames and nothing else: whatever the
+/// application itself writes there, such as with `print`, goes to its standard error, one line at a time. A detach
+/// keeps both streams open: a later frame goes to the core that hosts over the medium, if one does, and another
+/// visit can begin. When standard input ends, every connection on it ends with `gone` and
+/// `the standard input ended`, and the medium ends: the core unexposes the names exposed over it. `who` is empty.
 @MainActor public final class StdioEther: PortalsEther, PortalsMedium {
   private var pipes: Pipes?  // from the first attach, host or ended on
   private var attached: (receive: @MainActor ([UInt8]) -> Void, ended: @MainActor (String) -> Void)?
@@ -23,9 +24,9 @@ import Foundation
 
   public init() {}
 
-  /// Returns once this program's standard input has ended: whoever started the program let it go. In a program that
-  /// has exposed and entered nothing over it, it takes standard input and output as the first `attach` or `host`
-  /// does.
+  /// Returns once the application's standard input has ended, that is, once whoever started the application has
+  /// closed it. If the application has exposed and entered nothing over the ether, it takes over standard input and
+  /// output as the first `attach` or `host` does.
   public func ended() async {
     try? take()
     if !over { await withCheckedContinuation { waiting.append($0) } }
@@ -57,15 +58,15 @@ import Foundation
     hosted = nil
   }
 
-  /// Takes standard input and output, the first time. The frames leave through a copy of standard output of their
-  /// own, and standard output itself points at standard error from now on, written a line at a time.
+  /// Takes over standard input and output, the first time it is called. Frames are written through a separate copy
+  /// of standard output, and standard output itself points to standard error from then on, line-buffered.
   private func take() throws {
     if over { throw PortalError(code: "gone", message: inputEnded) }
     guard pipes == nil else { return }
     let input = fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 0), output = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 0)
-    _ = fcntl(output, F_SETNOSIGPIPE, 1)  // a far side that went away cannot end the program
+    _ = fcntl(output, F_SETNOSIGPIPE, 1)  // a write cannot terminate the application if the reader has gone away
     _ = dup2(STDERR_FILENO, STDOUT_FILENO)
-    _ = setvbuf(stdout, nil, _IOLBF, 0)  // what was printed before leaves now, on standard error
+    _ = setvbuf(stdout, nil, _IOLBF, 0)  // what was printed before is written out now, to standard error
     let pipes = Pipes(
       input: input, output: output, otherEndOpen: true,
       receive: { [weak self] frame in
@@ -77,7 +78,7 @@ import Foundation
     Thread { pipes.readFrames() }.start()
   }
 
-  /// Standard input ended: whoever started this program let it go.
+  /// Called when standard input ends, that is, when whoever started the application has closed it.
   private func end() {
     over = true
     for tell in [attached?.ended, hosted?.ended] { tell?(inputEnded) }

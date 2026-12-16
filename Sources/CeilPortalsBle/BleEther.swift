@@ -5,28 +5,30 @@ import CeilPortals
 import CoreBluetooth
 
 /// An ether to a device over Bluetooth LE. It finds the device by the name it advertises, writes packets to the
-/// device's portals service and hears the device's packets from it (see `BlePackets`).
+/// device's portals service and receives the device's packets from it (see `BlePackets`).
 @MainActor public final class BleEther: PortalsEther {
   private let name: String
   private var device: Device?  // while attached
 
-  /// `name`: the name the device advertises, or the beginning of it.
+  /// Creates an ether to a device.
+  ///
+  /// - Parameter name: The name the device advertises, or the beginning of it.
   public init(name: String) {
     self.name = name
   }
 
-  /// Starts looking for the device. It does not throw: whether there is Bluetooth is known a moment later. The
-  /// ether is ready once the device is found, connected and subscribed to.
+  /// Starts looking for the device. It does not throw, because whether Bluetooth is available is known only a
+  /// moment later. The ether is ready once the device is found, connected and subscribed to.
   public func attach(receive: @escaping @MainActor ([UInt8]) -> Void, ended: @escaping @MainActor (String) -> Void) {
     device = Device(name: name, receive: receive, ended: ended)
   }
 
-  /// A frame is dropped while the ether is not ready, and while more than 256 packets wait.
+  /// Sends a frame. It is dropped while the ether is not ready, and while more than 256 packets are waiting.
   public func send(_ frame: [UInt8]) {
     device?.send(frame)
   }
 
-  /// Nothing more is told. What waits still leaves: the connection is cancelled 200 ms later.
+  /// No callback is called after this. Waiting packets still go out: the connection is cancelled 200 ms later.
   public func detach() {
     device?.letGo()
     device = nil
@@ -40,12 +42,12 @@ private enum Gatt {
   static let output = CBUUID(string: "7cbf0003-c9bd-463f-8789-e53d718f0ac1")  // notifies
 }
 
-/// One attach: a central of its own, so that a new attach is never disturbed by an old connection being let go.
-/// Its callbacks come on the main queue.
+/// One attach, with its own central manager, so that a new attach is never disturbed by an old connection being
+/// released. Its callbacks arrive on the main queue.
 @MainActor private final class Device: NSObject, @MainActor CBCentralManagerDelegate, @MainActor CBPeripheralDelegate {
   private let name: String
-  private var receive: (@MainActor ([UInt8]) -> Void)?  // nil once let go
-  private var ended: (@MainActor (String) -> Void)?  // nil once told, or let go
+  private var receive: (@MainActor ([UInt8]) -> Void)?  // nil once released
+  private var ended: (@MainActor (String) -> Void)?  // nil once called, or once released
   private let central = CBCentralManager(delegate: nil, queue: .main)
   private var peripheral: CBPeripheral?  // the device, once found
   private var input: CBCharacteristic?
@@ -78,7 +80,7 @@ private enum Gatt {
     }
   }
 
-  /// Writes what waits, as far as CoreBluetooth takes it now.
+  /// Writes the waiting packets, as many as CoreBluetooth accepts at the moment.
   private func write() {
     guard let peripheral, let input else { return }
     while !waiting.isEmpty, peripheral.canSendWriteWithoutResponse {
@@ -86,19 +88,19 @@ private enum Gatt {
     }
   }
 
-  /// The ether ended by itself: told once, and not after it was let go.
+  /// Called when the ether ends on its own. `ended` is called once, and not after the device was released.
   private func end(_ reason: String) {
     let ended = self.ended
     self.ended = nil
     ended?(reason)
   }
 
-  // ── what CoreBluetooth tells ──────────────────────────────────────────────
+  // ── CoreBluetooth callbacks ───────────────────────────────────────────────
 
   func centralManagerDidUpdateState(_ central: CBCentralManager) {
     switch central.state {
     case .poweredOn where peripheral == nil:
-      // Every advertisement is heard, not only a device's first: its name may come in a later one.
+      // Every advertisement is received, not only a device's first: its name may arrive in a later one.
       central.scanForPeripherals(withServices: nil, options: [CBCentralManagerScanOptionAllowDuplicatesKey: true])
       Task { [weak self] in
         try? await Task.sleep(for: .seconds(15))
@@ -107,7 +109,7 @@ private enum Gatt {
       }
     case .poweredOff: end("Bluetooth is off")
     case .unauthorized: end("this app is not allowed to use Bluetooth")
-    case .unsupported: end("there is no Bluetooth here")
+    case .unsupported: end("Bluetooth is not supported on this device")
     case .resetting where peripheral != nil: end("the Bluetooth connection ended")
     default: break
     }

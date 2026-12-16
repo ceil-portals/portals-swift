@@ -4,8 +4,8 @@
 #include "shim.h"
 #include <stdlib.h>
 
-// The core and the app's two functions, in one block. The core comes first, so a pointer to it is
-// a pointer to the block.
+// The core and the application's two functions, in one block. The core comes first, so a pointer
+// to it is a pointer to the block.
 typedef struct {
   portals_core core;
   portals_send send;
@@ -20,7 +20,7 @@ static bool allow_call(const portal_event *call, portals_core *core) {
   return ((block *)core)->allow(getFromState(core, context), call);
 }
 
-// A link carries the frames of this side alone: there is nothing to listen for.
+// A link carries only this side's frames, so there is nothing to listen for.
 static const portal_api api = { .etherSend = ether_send, .etherListen = portal_unshared, .etherUnlisten = portal_unshared,
                                 .allow = allow_call, .random = arc4random, PORTAL_CBOR, PORTAL_OPERATIONS };
 

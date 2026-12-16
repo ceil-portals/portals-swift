@@ -1,22 +1,22 @@
 // Copyright (c) 2026 ceil.dev
 // SPDX-License-Identifier: MIT
 
-// The checks of this package, as a program: `swift run CeilPortalsChecks`. One line for each check, then the count;
-// the exit code is 1 when a check is wrong.
+// The tests of this package, as a program: `swift run CeilPortalsChecks`. It prints one line for each check, then
+// the count; the exit code is 1 if a check fails.
 //
-//   - The packets: the rules of the Bluetooth ether against the cases of the C library,
-//     `portals-c/ether-ble/conformance/packets.json` in this package. A case under "cut" gives a frame and a room,
-//     and the packets the frame leaves as. A case under "join" gives a capacity and the packets that arrive, and the
-//     frames handed on. Bytes are hex.
-//   - The core: two cores in this program over a medium in memory.
-//   - The programs, in `Programs.swift`: a program found in PATH, and this program started again by itself, which
-//     exposes over `StdioEther` and whose standard error is passed on, and once more as one that only waits for its
-//     standard input to end.
+//   - The packets: the rules of the Bluetooth ether, tested against the test cases of the C library,
+//     `portals-c/ether-ble/conformance/packets.json` in this package. A test case under "cut" has a frame, a `room`
+//     and the packets the frame is split into. A test case under "join" has a capacity, the packets that arrive and
+//     the frames that result. Bytes are in hex.
+//   - The core: two cores in this program over an in-memory medium.
+//   - The programs, in `Programs.swift`: a program found in PATH; another copy of this program, which this one
+//     starts, exposing over `StdioEther`, with its standard error forwarded; and one more copy that only waits for
+//     its standard input to end.
 import CeilPortals
 import CeilPortalsBle
 import Foundation
 
-// The copy of this program that a check starts runs nothing else: its standard output carries frames.
+// The copy of this program that a check starts does nothing else: its standard output carries frames.
 if CommandLine.arguments.contains(startedCopy) { await runAsStartedCopy() }
 if CommandLine.arguments.contains(idleCopy) { await runAsIdleCopy() }
 
@@ -26,7 +26,7 @@ let package = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deleti
 
 var checks = 0, wrong = 0
 
-/// One line for a check: ok when what came is what was expected.
+/// Prints one line for a check: ok if the actual result is the expected one.
 @MainActor func check(_ label: String, _ came: String, _ expected: String) {
   checks += 1
   guard came != expected else { return print("  ok  ", label) }
@@ -46,7 +46,7 @@ struct Fixture: Decodable {
   let cut: [Cut], join: [Join]
 }
 
-/// Bytes from hex. nil when it is not hex.
+/// Decodes bytes from hex, or returns nil if the string is not hex.
 func bytes(_ hex: String) -> [UInt8]? {
   let digits = Array(hex.utf8)
   guard digits.count % 2 == 0 else { return nil }
@@ -80,19 +80,19 @@ if let fixture = try? JSONDecoder().decode(Fixture.self, from: Data(contentsOf: 
 
 // ── the core ─────────────────────────────────────────────────────────────────
 
-/// A value as one line of JSON, keys in order. "nothing" for no value.
+/// A value as one line of JSON, with sorted keys, or "nothing" for no value.
 func json(_ value: Any?) -> String {
   guard let value else { return "nothing" }
   let data = try? JSONSerialization.data(withJSONObject: value, options: [.fragmentsAllowed, .sortedKeys])
   return data.map { String(decoding: $0, as: UTF8.self) } ?? "\(value)"
 }
 
-/// What a call came to: its value as JSON, or the error it threw.
+/// The outcome of a call: its value as JSON, or the error it threw.
 @MainActor func outcome(_ call: () async throws -> Any?) async -> String {
   do { return json(try await call()) } catch { return "\(error)" }
 }
 
-/// Waits until `done` holds, for five seconds at most.
+/// Waits until `done` returns true, for at most five seconds.
 @MainActor func until(_ done: () -> Bool) async {
   let start = Date()
   while !done() && Date().timeIntervalSince(start) < 5 { try? await Task.sleep(for: .milliseconds(10)) }
@@ -133,7 +133,7 @@ func json(_ value: Any?) -> String {
   home.unexpose("sensor")
 }
 
-/// Tables of actions kept in variables: written as a literal, filled by name, and an action taken out by name.
+/// Tables of actions kept in variables: written as a literal, filled by name, and with an action removed by name.
 @MainActor func tablesInVariables() async {
   let medium = LocalMedium(), home = PortalsCore(), away = PortalsCore()
   var actions: Actions = ["rename": { _, _ in nil }]
@@ -156,7 +156,7 @@ func json(_ value: Any?) -> String {
   home.unexpose("sensor")
 }
 
-/// A name exposed with nothing said about who gets in lets nobody in.
+/// A name exposed without an `allow` rule accepts nobody.
 @MainActor func nobodyUnlessSaid() async {
   let medium = LocalMedium(), home = PortalsCore(), away = PortalsCore()
   try? home.expose("sensor", over: medium, actions: ["read": { _, _ in 21 }])
@@ -166,7 +166,7 @@ func json(_ value: Any?) -> String {
   home.unexpose("sensor")
 }
 
-/// `allow` is asked for every call into the name, entering first.
+/// `allow` is called for every call into the name, starting with the call that enters.
 @MainActor func askedForEveryCall() async {
   let medium = LocalMedium(), home = PortalsCore(), away = PortalsCore()
   var asked: [String] = []
@@ -194,7 +194,7 @@ func json(_ value: Any?) -> String {
   home.unexpose("sensor")
 }
 
-/// What `@describe` answers for a name exposed with a type.
+/// What `@describe` returns for a name exposed with a type.
 @MainActor func describedWithAType() async {
   let medium = LocalMedium(), home = PortalsCore(), away = PortalsCore()
   try? home.expose(
@@ -213,9 +213,10 @@ func json(_ value: Any?) -> String {
   home.unexpose("thermostat")
 }
 
-/// Four calls at once whose answers are about 6,000 bytes each: a connection's queue holds two of them at a time. A
-/// host takes a call only while none of its own entries waits to be confirmed, so each action waits a moment before it
-/// answers: the host has taken all four calls when it makes the first answer, and two answers find no room.
+/// Four simultaneous calls whose replies are about 6,000 bytes each: a connection's queue holds two of them at a
+/// time. A host accepts a call only while none of its own entries is waiting to be acknowledged, so each action
+/// waits a moment before it returns: the host has accepted all four calls when it makes the first reply, and two
+/// replies do not fit.
 @MainActor func answersThatFindNoRoom() async {
   let medium = LocalMedium(), home = PortalsCore(), away = PortalsCore()
   let answer = String(repeating: "x", count: 6000)
@@ -245,26 +246,26 @@ func json(_ value: Any?) -> String {
   home.unexpose("sensor")
 }
 
-/// A name is an id of the frames, 1 to 36 visible ASCII characters: the core takes no other.
+/// A name is an id in the frames, 1 to 36 visible ASCII characters: the core accepts no other names.
 @MainActor func namesAreIds() async {
   let medium = LocalMedium(), home = PortalsCore(), away = PortalsCore()
   var exposed = "exposed", entered = "let in"
   do { try home.expose("two words", over: medium) } catch { exposed = "\(error)" }
   do { _ = try await away.enter("two words", over: medium.ether()) } catch { entered = "\(error)" }
-  let refused = #"failed: "two words" is not an id: an id is 1 to 36 visible ASCII characters, from ! to ~"#
+  let refused = #"failed: "two words" is not a valid id: an id must be 1 to 36 visible ASCII characters (! to ~)"#
   check("expose: a name that is not an id", exposed, refused)
   check("enter: a name that is not an id", entered, refused)
 }
 
-/// One core exposes 4 names at once, and holds 16 connections at once, entered and hosted together: one more is
-/// refused, and the refusal says the limit.
+/// One core exposes 4 names at the same time, and holds 16 connections at the same time, entered and hosted
+/// together: one more is rejected, and the error states the limit.
 @MainActor func everyPlaceTaken() async {
   let medium = LocalMedium(), home = PortalsCore(), away = PortalsCore()
   let names = ["a", "b", "c", "d"]
   var fifth = "exposed", refused = "nothing refused"
   for name in names { try? home.expose(name, over: medium, allow: .everyone) }
   do { try home.expose("e", over: medium) } catch { fifth = "\(error)" }
-  check("expose: a fifth name", fifth, "failed: every place is taken: one core exposes 4 names at once")
+  check("expose: a fifth name", fifth, "failed: limit reached: a core can expose at most 4 names")
   var sides: [HostSide] = []
   do {
     let ether = medium.ether()
@@ -274,12 +275,12 @@ func json(_ value: Any?) -> String {
   }
   check(
     "enter: a seventeenth connection of one core", "\(sides.count) let in, then \(refused)",
-    "16 let in, then failed: every place is taken: one core holds 16 connections at once")
+    "16 let in, then failed: limit reached: a core can hold at most 16 connections")
   sides.forEach { $0.close() }
   for name in names { home.unexpose(name) }
 }
 
-/// A visitor leaves, and the host takes a name back: each side is over with `gone`, and only the other side is told.
+/// A visitor leaves, and the host unexposes a name: each side ends with `gone`, and only the other side is notified.
 @MainActor func leavingAndUnexposing() async {
   let medium = LocalMedium(), home = PortalsCore(), away = PortalsCore()
   var gone: [String] = []
@@ -305,8 +306,8 @@ func json(_ value: Any?) -> String {
   }
 }
 
-/// An ether that carries its first frame out and none after it: a far side that is let in, whose next frame the
-/// host does not get.
+/// An ether that sends its first frame and none after it: a peer that is accepted, but whose next frame the host
+/// does not receive.
 @MainActor final class OneFrameEther: PortalsEther {
   private let under: any PortalsEther
   private var sent = 0
@@ -331,8 +332,8 @@ func json(_ value: Any?) -> String {
   }
 }
 
-/// A host has a visitor from the first frame the visitor sends once it is let in. A name taken back before that
-/// frame is told to that far side too.
+/// A host has a visitor from the first frame the visitor sends after it is accepted. If the name is unexposed
+/// before that frame, that peer is notified too.
 @MainActor func takenBackBeforeTheVisitorCameIn() async {
   let medium = LocalMedium(), home = PortalsCore(), away = PortalsCore()
   var came = 0, told: [String] = []
