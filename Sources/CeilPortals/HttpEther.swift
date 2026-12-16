@@ -94,23 +94,27 @@ import Foundation
     where !(connection.phase == .requesting && connection.isSent && connection.isEnded) {
       connection.task?.cancel()
       if connection.phase == .retryDelay || connection.phase == .requesting && !connection.isSent {
-        connection.task = run(connection, key)
+        connection.task = run(connection, key, last: true)
       }
     }
   }
 
   /// Starts a task that sends a connection's requests, the first one immediately. The task ends when it is cancelled,
   /// when the connection is no longer polled, or after its request if the ether no longer holds the connection.
-  private func run(_ connection: Connection, _ key: String) -> Task<Void, Never> {
+  ///
+  /// The task keeps a weak reference to the ether, so it ends when the ether is released. A task that `detach` starts
+  /// (`last`) keeps a strong reference instead, until its one request has finished: the frame is sent even if the
+  /// caller releases the ether right after `detach`.
+  private func run(_ connection: Connection, _ key: String, last: Bool = false) -> Task<Void, Never> {
     connection.phase = .requesting
     connection.inFlight = nil
     runningTasks += 1
-    return Task { [weak self] in
+    return Task { [weak self, held = last ? self : nil] in
       var delay: Duration? = .zero
       while let wait = delay {
         if wait > .zero { try? await Task.sleep(for: wait) }
-        guard let self, !Task.isCancelled else { break }
-        delay = await self.request(connection, key)
+        guard let ether = held ?? self, !Task.isCancelled else { break }
+        delay = await ether.request(connection, key)
       }
       self?.runningTasks -= 1
     }

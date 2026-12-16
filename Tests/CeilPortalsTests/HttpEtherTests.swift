@@ -227,6 +227,26 @@ import XCTest
     for name in ["sensor", "thermostat"] { portal.core.unexpose(name) }
   }
 
+  func testAfterDetachTheEndedFrameIsSentEvenIfTheEtherIsReleased() async throws {
+    let portal = HttpPortal()
+    try portal.core.expose("sensor", over: portal.medium, allow: .everyone)
+    weak var released: HttpEther?
+    do {
+      let away = PortalsCore(), ether = HttpEther(url: portal.url, session: portal.session)
+      released = ether
+      let sensor = try await away.enter("sensor", over: ether)
+      await until { portal.requests.count == 2 && portal.requests.last?.response != nil }
+      try? await Task.sleep(for: .milliseconds(200))  // the ether has handled the response, and waits to poll
+      sensor.close()
+      away.detach(ether)
+    }
+    await until { portal.endedFrames == 1 && portal.requestsInFlight == 0 && released == nil }
+    XCTAssertEqual(portal.endedFrames, 1)
+    XCTAssertEqual(portal.requestsInFlight, 0)
+    XCTAssertNil(released)  // the last request has finished, and nothing holds the ether
+    portal.core.unexpose("sensor")
+  }
+
   func testACallMadeWhileARequestIsHeldReplacesThatRequest() async throws {
     let portal = HttpPortal()
     portal.heldNames = ["sensor"]
