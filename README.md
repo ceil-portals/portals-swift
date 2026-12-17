@@ -6,14 +6,14 @@ Portals lets one compute environment reach another: a browser page, a server, a 
 
 | Product | Contents |
 | --- | --- |
-| `CeilPortals` | The core, `PortalsCore`; the values a call carries; an in-memory medium; the ethers that need only Foundation: over two named pipes, to a program this side starts, to the program that started this one, over a USB serial port, and to a portal over HTTP; and `JsonPackager`, which converts frames to and from JSON text for a custom ether |
+| `CeilPortals` | The core, `PortalsCore`; the values a call carries; `EnvRemote`, for reading, writing, calling and observing an env by path; an in-memory medium; the ethers that need only Foundation: over two named pipes, to a program this side starts, to the program that started this one, over a USB serial port, and to a portal over HTTP; and `JsonPackager`, which converts frames to and from JSON text for a custom ether |
 | `CeilPortalsBle` | The Bluetooth LE ether. It is a separate product, so that an app that does not use Bluetooth does not link CoreBluetooth |
 
 Add the package to your `Package.swift`, and the products you use to your target:
 
 ```swift
 dependencies: [
-  .package(url: "https://github.com/ceil-portals/portals-swift", from: "0.1.2")
+  .package(url: "https://github.com/ceil-portals/portals-swift", from: "0.1.4")
 ],
 targets: [
   .target(name: "MyApp", dependencies: [.product(name: "CeilPortals", package: "portals-swift")])
@@ -283,7 +283,61 @@ A reply whose payload has no JSON form, such as a map whose keys are not strings
 
 ## An env
 
-An env is the standard type that a name can be exposed with: it has a schema, and it is read with `get`, written with `set` and called with `call`, each by path, a list of names. Its reply to `@describe` includes `type: "env"`. This package has no helper for envs: you call the four actions yourself, such as `try await thermostat.call("schema")`, `try await thermostat.call("get", ["target"])` and `try await thermostat.call("set", [["target"], 22])`, and you expose an env by exposing those actions, with `type: "env"`. The schema's shape and the rules of the four actions are in [the env README of the C library](https://github.com/ceil-portals/portals-c/blob/main/env/README.md).
+An env is the standard type that a name can be exposed with: it has a schema, and it is read with `get`, written with `set` and called with `call`, each by path, a list of names. Its reply to `@describe` includes `type: "env"`. The schema's shape and the rules of the four actions are in [the env README of the C library](https://github.com/ceil-portals/portals-c/blob/main/env/README.md).
+
+`openEnv` enters an env and returns two things: an `EnvRemote`, which calls the env's actions for you, by path, and the `HostSide` of the connection:
+
+```swift
+let (thermostat, host) = try await core.openEnv("thermostat", over: ether)
+print(try await thermostat.get() ?? "nothing")                    // every value
+print(try await thermostat.get(["limits", "high"]) ?? "nothing")  // the value at ["limits", "high"]
+try await thermostat.set(["target"], 22)
+print(try await thermostat.call(["nudge"], 2) ?? "nothing")       // the result of nudge
+print(try await thermostat.schema(["target"]) ?? "nothing")       // the node of target in the schema
+host.close()
+```
+
+A path such as `["limits", "high"]` leads from the env down, one name per step, and the empty path `[]` is the env itself. `schema`, `get`, `set` and `call` each send the action of the same name, with the payload that the env type defines, and throw the env's errors unchanged:
+
+- `schema(path)` sends `schema` with no payload, and returns the node at the path, found by `key` among the `children` of each node. If no node is at the path, it throws `unknown`. The path is optional and defaults to `[]`: `schema()` returns the whole schema.
+- `get(path)` sends `get` with the path, and returns the value there. The path is optional and defaults to `[]`: `get()` returns every value.
+- `set(path, value)` sends `set` with `[path, value]`. A nil value is sent as null.
+- `call(path, payload)` sends `call` with `[path, payload]`, and returns the function's result. The payload is optional: if you pass none, it sends `[path]`. To send null as the payload, pass `NSNull()`.
+
+`observe(_:_:)` calls your function with the value at a path, as `get` returns it, after each change at the path, above it or under it. With `["limits"]`, your function is called after a change at `["limits", "high"]`, at `["limits"]` or at `[]`, and not after one at `["celsius"]`. `observe` returns once the env has accepted the observation, with the function that stops it:
+
+```swift
+let stop = try await thermostat.observe(["limits"]) { limits in
+  print(limits ?? "nothing")  // the value at ["limits"], after each change
+}
+// ...
+await stop()
+```
+
+- The env must have the action `observe`. With an env that does not have it, `observe` throws `unknown`.
+- The env notifies a visitor of a change by calling the visitor's action `changed` with the path that changed. `openEnv` provides that action. On a remote created without `hear` (see below), `observe` throws `unknown` with `this remote is not notified of changes: enter the env with openEnv`, and sends nothing.
+- Your function is not called at the start. After you call `stop()`, it is not called again. `stop()` never throws.
+- Functions that observe one path share one observation: the remote sends `observe` with `[path]` for the first, and with `[path, true]` when the last one stops. That call of `stop()` returns once the env has replied.
+- Notifications that arrive while the value is being read result in one more read, after it. A read that fails calls no function.
+
+`openEnv(_:over:actions:timeout:onClose:)` takes the same arguments as `enter`, and adds the action `changed` to your `actions`. If your `actions` include `changed`, it throws `failed` with `actions must not include "changed": openEnv provides it`, and enters nothing. If you pass no `timeout`, the default of `enter`, 10 seconds, applies. `close()` on the `HostSide` that it returns leaves the connection.
+
+For a connection that you entered with `enter`, create the remote with `EnvRemote(_:hear:)`. Its first argument sends one action of the env with its payload and returns the result, as `HostSide.call` does. To observe over such a connection, provide the action `changed` yourself, and pass `hear`: it is called once, when the remote is created, with the function that receives each notification, and your action `changed` passes its payload to that function:
+
+```swift
+var notify: (@MainActor (Any?) -> Void)?
+let host = try await core.enter("thermostat", over: ether, actions: [
+  "changed": { path in
+    notify?(path)
+    return nil
+  }
+])
+let thermostat = EnvRemote({ action, payload in try await host.call(action, payload) }, hear: { notify = $0 })
+```
+
+`hear` is optional: a remote created without it can do everything except observe.
+
+To expose an env, expose its actions with `type: "env"`, as in `try home.expose("thermostat", over: medium, type: "env", allow: .everyone, actions: actions)`, where `actions` holds `schema`, `get`, `set` and `call`, and `observe` if the env can be observed. An env with `observe` calls `visitor.call("changed", path)` after each change, for every visitor that observes the path that changed, a path above it or a path under it. The rules of `observe` are in [the env README of the TypeScript library](https://github.com/ceil-portals/portals-ts/blob/main/env/README.md#change-notifications-observe).
 
 ## The limits
 
@@ -358,7 +412,7 @@ swift test
 - the core's Swift API, with two cores in one program over an in-memory medium;
 - the ethers for programs: a program started by its name in `PATH`; another copy of this program, which this one starts, exposing over `StdioEther`, with its standard error forwarded; and one more copy that only waits for its standard input to end.
 
-It prints one line for each check and a final line with the count, and exits with 1 if a check fails. `swift test` runs the tests of the Swift API. They include tests of `JsonPackager` against the paradigm's test cases, and tests of `HttpEther` against a portal that runs inside the test process, so no request leaves the process. The paradigm's test cases are read from `examples.txt` in [the paradigm's repository](https://github.com/ceil-portals/portals-paradigm). The tests look for that repository in the folder named by the environment variable `PARADIGM`, or else in a folder named `portals-paradigm` next to this repository. If the file cannot be read, the test fails with a message that includes the path it tried. The tests use XCTest, which comes with Xcode but not with the Command Line Tools alone. If `swift` uses the Command Line Tools, `swift test` fails with `unable to resolve module dependency: 'XCTest'`; this command runs the tests with Xcode's tools instead:
+It prints one line for each check and a final line with the count, and exits with 1 if a check fails. `swift test` runs the tests of the Swift API. They include tests of `EnvRemote` and `openEnv` against an env that runs inside the test process, tests of `JsonPackager` against the paradigm's test cases, and tests of `HttpEther` against a portal that runs inside the test process, so no request leaves the process. The paradigm's test cases are read from `examples.txt` in [the paradigm's repository](https://github.com/ceil-portals/portals-paradigm). The tests look for that repository in the folder named by the environment variable `PARADIGM`, or else in a folder named `portals-paradigm` next to this repository. If the file cannot be read, the test fails with a message that includes the path it tried. The tests use XCTest, which comes with Xcode but not with the Command Line Tools alone. If `swift` uses the Command Line Tools, `swift test` fails with `unable to resolve module dependency: 'XCTest'`; this command runs the tests with Xcode's tools instead:
 
 ```sh
 DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift test
