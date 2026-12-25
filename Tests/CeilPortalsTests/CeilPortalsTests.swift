@@ -154,6 +154,35 @@ import XCTest
     home.unexpose("sensor")
   }
 
+  /// `away` enters until it has no free slot, and then `home`, the host of all these connections, has none either. A
+  /// host may assign the slot of a visitor whose connection has not opened yet to a new visitor, so the test waits
+  /// until all of them have opened. No visitor is quiet, because `home` has no tick during the test.
+  func testACoreHolds64ConnectionsAndTheNextOneIsRejectedUntilOneEnds() async throws {
+    let medium = LocalMedium(), home = PortalsCore(resendInterval: .seconds(60)), ether = medium.ether()
+    let away = PortalsCore(), other = PortalsCore()
+    var opened = 0, closes: [String] = [], sides: [HostSide] = []
+    try home.expose(
+      "sensor", over: medium, allow: .everyone, actions: ["read": { _, _ in 21 }], onOpen: { _ in opened += 1 },
+      onClose: { closes.append("\($1)") })
+    for _ in 1 ... 64 { sides.append(try await away.open("sensor", over: ether)) }
+    await until { opened == 64 }
+    let fromAway = await outcome { try await away.open("sensor", over: ether).name }
+    let fromOther = await outcome { try await other.open("sensor", over: medium.ether()).name }
+    XCTAssertEqual(fromAway, "failed: limit reached: a core can hold at most 64 connections")
+    XCTAssertEqual(fromOther, "failed")
+    for side in sides {
+      let read = await outcome { try await side.call("read", timeout: .seconds(5)) }
+      XCTAssertEqual(read, "21")
+    }
+    XCTAssertEqual(closes, [])
+    sides[0].close()
+    await until { closes.count == 1 }
+    let next = await outcome { try await other.open("sensor", over: medium.ether()).name }
+    XCTAssertEqual(next, #""sensor""#)
+    sides.forEach { $0.close() }
+    home.unexpose("sensor")
+  }
+
   /// An action's name must not be empty or start with `@`. A null character would end the name in the C core.
   func testNoSideProvidesAnActionWithANameThatIsNotAllowed() async throws {
     let medium = PeerMedium(), home = PortalsCore(), away = PortalsCore(), host = Peer(on: PeerMedium())

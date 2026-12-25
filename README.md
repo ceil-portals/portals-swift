@@ -72,7 +72,7 @@ The name that actions are exposed under is an id in the frames: 1 to 36 visible 
 
 The name of an action must not be empty, must not start with `@`, because such names are reserved, and must not contain a null character. If one of the `actions` has such a name, `expose` and `open` throw `failed` with `"<name>" is not a valid action name: it must not be empty, start with @ or contain a null character`. A call with a name that is empty or contains a null character throws `failed` with `the name of an action must not be empty or contain a null character`, and nothing is sent.
 
-One core can expose up to 4 names and hold up to 16 connections at the same time, counting entered and hosted connections together. When a limit is reached, `expose` throws `failed` with `limit reached: a core can expose at most 4 names`, and `open` throws `failed` with `limit reached: a core can hold at most 16 connections`. If a name is already exposed, `expose` throws `failed` with `"<name>" is already exposed`.
+One core can expose up to 4 names and hold up to 64 connections at the same time, counting entered and hosted connections together. When a limit is reached, `expose` throws `failed` with `limit reached: a core can expose at most 4 names`, and `open` throws `failed` with `limit reached: a core can hold at most 64 connections`. If a name is already exposed, `expose` throws `failed` with `"<name>" is already exposed`.
 
 ## Calls, values and errors
 
@@ -407,7 +407,7 @@ func send(_ frame: [UInt8]) {
 if let frame = JsonPackager.unpack(text) { receive(frame) }
 ```
 
-A reply whose payload has no JSON form, such as a map whose keys are not strings, is packed as the error `failed`, with the message `the value has no JSON form`. Text that is a frame with a part that cannot be read, such as a `sync` that is not a number, still unpacks, so that the core applies the paradigm's rules to that part. If only a payload cannot be converted, because it is nested deeper than 64 levels or holds a number too large for a 64-bit float, such as `1e999`, its call fails with `failed`, and the connection stays open. Both functions are safe to call from any thread.
+A reply whose payload has no JSON form, such as a map whose keys are not strings, is packed as the error `failed`, with the message `the value has no JSON form`. Text that is a frame with a part that cannot be read, such as a `sync` that is not a number, still unpacks, so that the core applies the paradigm's rules to that part. If a payload is nested deeper than the [`maxDepth`](#the-limits) of the core, or holds a number too large for a 64-bit float, such as `1e999`, only its call fails, with `failed`, and the connection stays open. Text that is nested deeper than 1,024 levels is not a frame. Both functions are safe to call from any thread.
 
 ## A space
 
@@ -469,20 +469,30 @@ To expose a space, expose its actions with `type: "space"`, as in `try home.expo
 
 ## The limits
 
-The package builds the core with these limits. They are fixed at build time: your code cannot change them.
+A core has these limits. Your code can set the last one, `maxDepth`. The others are fixed at build time: your code cannot change them.
 
 | Limit | Value |
 | --- | --- |
 | Names one core exposes at the same time | 4 |
-| Connections at the same time, entered and hosted together | 16 |
+| Connections at the same time, entered and hosted together | 64 |
 | The largest frame the core sends | 16,384 bytes |
 | Unacknowledged calls and replies, per connection | 16,384 bytes |
 | Calls of the other side that have no reply yet, per connection: their actions are running, or their replies wait for space | 256 |
 | The longest visitor id the core holds | 36 bytes |
 | The time after which a visitor that sends nothing is quiet: a new visitor replaces it when no slot is free | 8 resend intervals, which is 8 seconds by default |
-| Arrays and dictionaries nested in each other, in a payload or a result | 64 levels |
+| Arrays and dictionaries nested in each other, in a payload or a result (`maxDepth`) | 64 levels by default |
 
-A payload or result must fit in one frame: a little under 16,384 bytes. The reply to `@describe` must fit too: if a name has more actions than fit, `@describe` fails with `failed`. A call that does not fit in its connection's queue of unacknowledged calls and replies throws `failed` with `the call could not be queued` immediately: it does not wait for space. A reply that does not fit there does wait: the core keeps it, and sends it once the other side has acknowledged the entries queued before it. A reply whose connection ends first is dropped. A call that arrives while 256 calls of its connection have no reply fails with `failed` and `limit reached: a connection can have at most 256 calls without a reply`, and its action does not run. If there is no space for that reply either, the connection ends with `gone` and the same message. A payload or a result that is nested deeper than 64 levels is neither sent nor read: its call fails with `failed`, and the connection stays open.
+One core uses about 1.1 MB of memory, most of it for the queues of its 64 connections.
+
+A payload or result must fit in one frame: a little under 16,384 bytes. The reply to `@describe` must fit too: if a name has more actions than fit, `@describe` fails with `failed`. A call that does not fit in its connection's queue of unacknowledged calls and replies throws `failed` with `the call could not be queued` immediately: it does not wait for space. A reply that does not fit there does wait: the core keeps it, and sends it once the other side has acknowledged the entries queued before it. A reply whose connection ends first is dropped. A call that arrives while 256 calls of its connection have no reply fails with `failed` and `limit reached: a connection can have at most 256 calls without a reply`, and its action does not run. If there is no space for that reply either, the connection ends with `gone` and the same message.
+
+If your data is nested deeper than 64 levels, create the core with a higher limit:
+
+```swift
+let core = PortalsCore(maxDepth: 256)
+```
+
+`maxDepth` must be from 1 to 512. It applies to what the core sends and to what it receives, whether the ether carries frames as bytes or as JSON text. A payload or a result that is nested deeper is neither sent nor read: its call fails with `failed`, and the connection stays open. The two sides of a connection can have different limits, so set a limit that is high enough on both. `set` and `call` of a space send the value in an array with its path, which is one more level. The other side decides how deep the values that it sends are nested, so do not set a higher limit than your data needs.
 
 ## Platforms
 

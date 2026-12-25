@@ -44,7 +44,7 @@ import XCTest
       var items = Items(rest: payload[...])
       let expected = items.value()
       do {
-        let value = try unpack(payload), packed = try pack(value)
+        let value = try unpack(payload, maxDepth: 64), packed = try pack(value, maxDepth: 64)
         var packedItems = Items(rest: packed[...])
         guard text(of: value) == expected, packedItems.value() == expected else {
           let problem = "is read as \(text(of: value)) and packed as \(hex(packed)), not \(expected ?? "rejected")"
@@ -75,7 +75,7 @@ import XCTest
     ]
     for (bytes, expected) in values {
       var items = Items(rest: bytes[...])
-      XCTAssertEqual((try? unpack(bytes)).map(text(of:)), expected, hex(bytes))
+      XCTAssertEqual((try? unpack(bytes, maxDepth: 64)).map(text(of:)), expected, hex(bytes))
       XCTAssertEqual(items.value(), expected, hex(bytes))
     }
   }

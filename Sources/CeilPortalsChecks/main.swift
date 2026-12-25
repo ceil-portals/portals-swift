@@ -288,7 +288,7 @@ func json(_ value: Any?) -> String {
   check("open: a name that is not an id", entered, refused)
 }
 
-/// One core exposes 4 names at the same time, and holds 16 connections at the same time, entered and hosted
+/// One core exposes 4 names at the same time, and holds 64 connections at the same time, entered and hosted
 /// together: one more is rejected, and the error states the limit.
 @MainActor func everyPlaceTaken() async {
   let medium = LocalMedium(), home = PortalsCore(), away = PortalsCore()
@@ -300,13 +300,13 @@ func json(_ value: Any?) -> String {
   var sides: [HostSide] = []
   do {
     let ether = medium.ether()
-    for _ in 1 ... 17 { sides.append(try await away.open("a", over: ether)) }
+    for _ in 1 ... 65 { sides.append(try await away.open("a", over: ether)) }
   } catch {
     refused = "\(error)"
   }
   check(
-    "open: a seventeenth connection of one core", "\(sides.count) let in, then \(refused)",
-    "16 let in, then failed: limit reached: a core can hold at most 16 connections")
+    "open: a 65th connection of one core", "\(sides.count) let in, then \(refused)",
+    "64 let in, then failed: limit reached: a core can hold at most 64 connections")
   sides.forEach { $0.close() }
   for name in names { home.unexpose(name) }
 }

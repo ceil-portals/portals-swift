@@ -71,11 +71,12 @@ final class JsonPackagerTests: XCTestCase {
     }
   }
 
-  /// Payloads that cannot be converted, as JSON text: 65 levels, and a number too large for a 64-bit float.
-  private let notConverted = [nested(65), "1e999", #"{"celsius":[21,-1e999]}"#]
+  /// Payloads that a core with the default `maxDepth` cannot read, as JSON text. The packager converts the one of 65
+  /// levels. It does not convert the one of 513 levels, or a number too large for a 64-bit float.
+  private let notRead = [nested(65), nested(513), "1e999", #"{"celsius":[21,-1e999]}"#]
 
   /// The action returns its payload. The next call has a payload of 64 levels.
-  @MainActor func testACallWithAPayloadThatIsNotConvertedGetsFailedAndTheNextCallRuns() async throws {
+  @MainActor func testACallWithAPayloadThatIsNotReadGetsFailedAndTheNextCallRuns() async throws {
     let medium = PeerMedium(), core = PortalsCore(), visitor = Peer(on: medium)
     var ran = 0, closes: [String] = [], index = 1
     let echo: Action = { payload, _ in
@@ -93,7 +94,7 @@ final class JsonPackagerTests: XCTestCase {
       await until { reply() != nil }
       return json(reply()?["error"] ?? reply()?["payload"])
     }
-    for (number, payload) in notConverted.enumerated() {
+    for (number, payload) in notRead.enumerated() {
       let failed = try await reply(to: payload)
       XCTAssertEqual(failed, #"{"code":"failed","message":"the payload cannot be read"}"#, payload)
       XCTAssertEqual(ran, number, payload)
@@ -105,7 +106,7 @@ final class JsonPackagerTests: XCTestCase {
     core.unexpose("sensor")
   }
 
-  @MainActor func testAReplyWithAPayloadThatIsNotConvertedFailsItsCallAndTheNextCallGetsItsReply() async throws {
+  @MainActor func testAReplyWithAPayloadThatIsNotReadFailsItsCallAndTheNextCallGetsItsReply() async throws {
     let core = PortalsCore(), host = Peer(on: PeerMedium())
     let sensor = try await host.accept(Task { try await core.open("sensor", over: host) })
     var index = 1
@@ -117,7 +118,7 @@ final class JsonPackagerTests: XCTestCase {
       host.pass(try arrived(host.nextFrame([["reply": index, "payload": 0]]), payload))
       return await reading.value
     }
-    for payload in notConverted {
+    for payload in notRead {
       let failed = try await read(payload), next = try await read(nested(64))
       XCTAssertEqual(failed, "failed: the payload cannot be read", payload)
       XCTAssertEqual(next, nested(64), "after \(payload)")
@@ -127,8 +128,8 @@ final class JsonPackagerTests: XCTestCase {
   }
 
   /// The core does not read the payload of the reply to `@enter`.
-  @MainActor func testAReplyToEnterWithAPayloadThatIsNotConvertedOpensTheVisit() async throws {
-    for payload in notConverted {
+  @MainActor func testAReplyToEnterWithAPayloadThatIsNotReadOpensTheVisit() async throws {
+    for payload in notRead {
       let core = PortalsCore(), host = Peer(on: PeerMedium())
       let entering = Task { await outcome { try await core.open("sensor", over: host).name } }
       await until { host.newest != nil }

@@ -27,9 +27,10 @@ bool portals_stands(portals_core *core, uint32_t link);
 // got with the frame that began the connection, or with the one that accepted a visit of this side. It holds the
 // connection of a quiet peer too, which portals_stands does not count.
 bool portals_holds(portals_core *core, uint32_t who);
-// The limits the core is built with, which Swift does not see in portals.h: how many names one core can expose
-// at the same time, and how many connections it can hold at the same time, entered and hosted together.
+// The limits the C files are built with, which Swift does not see in their headers: how many names one core can expose
+// at the same time, how many connections it can hold at the same time, entered and hosted together, and how many levels
+// deep the JSON packager converts a value.
 typedef struct {
-  size_t exposed, connections;
+  size_t exposed, connections, depth;
 } portals_limits;
 extern const portals_limits portals_built;

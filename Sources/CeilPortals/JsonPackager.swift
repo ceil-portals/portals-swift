@@ -24,12 +24,13 @@ public enum JsonPackager {
 
   /// Unpacks a frame that was received as JSON text into the frame to pass to `receive`. A part of the frame that
   /// cannot be read, such as a `sync` that is not a number, becomes bytes that the core cannot read, at the same
-  /// position, so the core applies the paradigm's rules to that part. A payload that is nested deeper than 64 levels,
-  /// or that holds a number too large for a 64-bit float, is not such a part: only its call fails, with `failed`, and
-  /// the connection stays open.
+  /// position, so the core applies the paradigm's rules to that part. A payload is not such a part: if it is nested
+  /// deeper than the `maxDepth` of the core, or holds a number too large for a 64-bit float, only its call fails, with
+  /// `failed`, and the connection stays open.
   ///
   /// - Returns: The frame, or nil if the text is not a frame. That is the case if the text is not JSON or not an
-  ///   object, if its `from` or `to` is not an id, or if it does not have exactly one of `queue` and `error`.
+  ///   object, if it is nested deeper than 1,024 levels, if its `from` or `to` is not an id, or if it does not have
+  ///   exactly one of `queue` and `error`.
   public static func unpack(_ text: String) -> [UInt8]? {
     var text = text
     return text.withUTF8 { text in

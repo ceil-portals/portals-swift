@@ -8,9 +8,13 @@ import PackageDescription
 // file that creates a core for Swift, which holds a complete core by value.
 let limits: [CSetting] = [
   .define("PORTAL_MAX_EXPOSED", to: "4"),
-  .define("PORTAL_MAX_CONNECTIONS", to: "16"),
+  .define("PORTAL_MAX_CONNECTIONS", to: "64"),
   .define("PORTAL_QUEUE_SIZE", to: "16384"),
   .define("PORTAL_FRAME_SIZE", to: "16384"),
+  // How many levels deep the JSON packager converts a value. It is also the highest `maxDepth` that `PortalsCore`
+  // accepts, so every value that a core can send has a JSON form. With a higher number, Swift needs more stack to
+  // release a value.
+  .define("PORTAL_JSON_DEPTH", to: "512"),
 ]
 
 let package = Package(

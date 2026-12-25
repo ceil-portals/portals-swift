@@ -34,7 +34,7 @@ static void end_after_sending(portal_connection *c, portal_event *event, portal_
   defaults.end(c, event, code, message, answer, core);
 }
 
-const portals_limits portals_built = { PORTAL_MAX_EXPOSED, PORTAL_MAX_CONNECTIONS };
+const portals_limits portals_built = { PORTAL_MAX_EXPOSED, PORTAL_MAX_CONNECTIONS, PORTAL_JSON_DEPTH };
 
 portals_core *portals_new(void *context, portals_send send, portals_allow allow) {
   block *b = calloc(1, sizeof *b);

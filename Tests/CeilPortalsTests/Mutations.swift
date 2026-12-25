@@ -48,10 +48,10 @@ struct Cases {
         let text = [UInt8](try JSONSerialization.data(withJSONObject: frame, options: .sortedKeys))
         texts.append(Case(bytes: text, fields: text.indices.filter { (0x30 ... 0x39).contains(text[$0]) }))
         let entries = (frame as? [String: Any])?["queue"] as? [[String: Any]] ?? []
-        payloads += try entries.compactMap { $0["payload"] }.map { Case(packed: try pack($0)) }
+        payloads += try entries.compactMap { $0["payload"] }.map { Case(packed: try pack($0, maxDepth: 64)) }
       }
     }
-    payloads += try described.compactMap { $0["payload"] }.map { Case(packed: try pack($0)) }
+    payloads += try described.compactMap { $0["payload"] }.map { Case(packed: try pack($0, maxDepth: 64)) }
   }
 
   private static func bytes(hex digits: String) -> [UInt8] {

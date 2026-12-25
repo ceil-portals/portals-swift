@@ -227,6 +227,7 @@ private func checkNames(_ actions: some Collection<String>) throws {
 
   private var core: UnsafeMutablePointer<portals_core>!
   private let resendInterval: Duration
+  private let maxDepth: Int
   /// The attached ethers, keyed by the link number the C core uses for each.
   private var ethers: [UInt32: any PortalsEther] = [:] { didSet { repeatWhileInUse() } }
   /// The names this side exposes.
@@ -249,13 +250,20 @@ private func checkNames(_ actions: some Collection<String>) throws {
 
   /// Creates a core that exposes nothing and holds no connection.
   ///
-  /// - Parameter resendInterval: The interval at which the core resends the entries that are not acknowledged. It must
-  ///   be above zero, and longer than the round-trip time of every medium that the core uses: otherwise, the core
-  ///   resends entries whose acknowledgement is still in transit. A visitor from which no frame arrives for 8 intervals
-  ///   is quiet: a new visitor replaces it when no slot is free.
-  public init(resendInterval: Duration = .seconds(1)) {
+  /// - Parameters:
+  ///   - resendInterval: The interval at which the core resends the entries that are not acknowledged. It must be above
+  ///     zero, and longer than the round-trip time of every medium that the core uses: otherwise, the core resends
+  ///     entries whose acknowledgement is still in transit. A visitor from which no frame arrives for 8 intervals is
+  ///     quiet: a new visitor replaces it when no slot is free.
+  ///   - maxDepth: How many levels deep arrays and dictionaries can be nested in each other, in a payload or a result.
+  ///     It must be from 1 to 512. A value that is nested deeper is neither sent nor read: its call fails with
+  ///     `failed`, and the connection stays open.
+  public init(resendInterval: Duration = .seconds(1), maxDepth: Int = 64) {
     precondition(resendInterval > .zero, "the resend interval must be above zero")
+    precondition(
+      (1 ... portals_built.depth).contains(maxDepth), "the maximum depth must be from 1 to \(portals_built.depth)")
     self.resendInterval = resendInterval
+    self.maxDepth = maxDepth
     core = portals_new(
       Unmanaged.passUnretained(self).toOpaque(),
       { context, link, frame, length in
@@ -307,7 +315,7 @@ private func checkNames(_ actions: some Collection<String>) throws {
       "description": description, "actions": type == nil ? actions.table.mapValues { _ in [String: Any]() } : [:],
     ]
     provided["type"] = type
-    let described = try pack(provided)
+    let described = try pack(provided, maxDepth: 3)  // `maxDepth` of the core is for the application's values
     let held = try hold(name)
     let link = try attach(ether)
     let connection = portal_open(core, held, link)
@@ -421,7 +429,7 @@ private func checkNames(_ actions: some Collection<String>) throws {
     guard !action.isEmpty, !action.utf8.contains(0) else {
       throw PortalError(code: "failed", message: "the name of an action must not be empty or contain a null character")
     }
-    let body = try payload.map(pack)
+    let body = try payload.map { try pack($0, maxDepth: maxDepth) }
     let index = withBytes(body) { body in action.withCString { portal_call(core, connection, $0, body) } }
     guard index != 0 else { throw PortalError(code: "failed", message: "the call could not be queued") }
     return try await answer(Key(connection: connection, index: index), within: timeout)
@@ -646,7 +654,7 @@ private func checkNames(_ actions: some Collection<String>) throws {
     case PORTAL_OPEN:
       settle(key, .success(nil))
     case PORTAL_REPLY where event.code == PORTAL_OK:
-      settle(key, Result { try copy(event.body).map(unpack) })
+      settle(key, Result { try copy(event.body).map { try unpack($0, maxDepth: maxDepth) } })
     case PORTAL_REPLY:
       settle(key, .failure(PortalError(event.code, copy(event.body))))
     case PORTAL_CLOSE:
@@ -685,7 +693,8 @@ private func checkNames(_ actions: some Collection<String>) throws {
     guard let action else { return reply(ref, .failure(PortalError(code: "unknown"))) }
     Task {
       do {
-        reply(ref, .success(try await action(payload.map(unpack)).map(pack)))
+        let result = try await action(payload.map { try unpack($0, maxDepth: maxDepth) })
+        reply(ref, .success(try result.map { try pack($0, maxDepth: maxDepth) }))
       } catch {
         reply(ref, .failure(error as? PortalError ?? PortalError(code: "failed", message: "\(error)")))
       }
