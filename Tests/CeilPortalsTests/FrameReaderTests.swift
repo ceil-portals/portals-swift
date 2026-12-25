@@ -309,13 +309,15 @@ private struct Items {
   }
 }
 
-/// A value that a payload can hold, as text. A number has the same text in every type that holds it.
+/// A value that a payload can hold, as text. A number has the same text in every type that holds it, and every NaN
+/// has the same text, whatever its sign and its payload.
 private func text(of value: Any) -> String {
   switch value {
   case is NSNull: "null"
   case let flag as Bool: flag ? "true" : "false"
   case let number as Int: "\(number)"
   case let number as UInt64: "\(number)"
+  case let number as Double where number.isNaN: "nan"
   case let number as Double:
     Int64(exactly: number).map { "\($0)" } ?? UInt64(exactly: number).map { "\($0)" } ?? "\(number)"
   case let text as String: text.debugDescription
