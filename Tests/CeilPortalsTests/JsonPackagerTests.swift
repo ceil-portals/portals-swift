@@ -70,6 +70,86 @@ final class JsonPackagerTests: XCTestCase {
       XCTAssertNil(JsonPackager.unpack(text), text)
     }
   }
+
+  /// Payloads that cannot be converted, as JSON text: 65 levels, and a number too large for a 64-bit float.
+  private let notConverted = [nested(65), "1e999", #"{"celsius":[21,-1e999]}"#]
+
+  /// The action returns its payload. The next call has a payload of 64 levels.
+  @MainActor func testACallWithAPayloadThatIsNotConvertedGetsFailedAndTheNextCallRuns() async throws {
+    let medium = PeerMedium(), core = PortalsCore(), visitor = Peer(on: medium)
+    var ran = 0, closes: [String] = [], index = 1
+    let echo: Action = { payload, _ in
+      ran += 1
+      return payload
+    }
+    try core.expose(
+      "sensor", over: medium, allow: .everyone, actions: ["echo": echo], onClose: { closes.append("\($1)") })
+    await visitor.deliver(visitor.enterFrame("sensor", id: "a1"))
+    /// Calls `echo` with a payload, and returns the error or the payload of the reply. All of them are JSON text.
+    func reply(to payload: String) async throws -> String {
+      index += 1
+      await visitor.deliver(try arrived(visitor.nextFrame([["call": "echo", "payload": 0]]), payload))
+      let reply = { (visitor.newest?["queue"] as? [[String: Any]])?.last { $0["reply"] as? Int == index } }
+      await until { reply() != nil }
+      return json(reply()?["error"] ?? reply()?["payload"])
+    }
+    for (number, payload) in notConverted.enumerated() {
+      let failed = try await reply(to: payload)
+      XCTAssertEqual(failed, #"{"code":"failed","message":"the payload cannot be read"}"#, payload)
+      XCTAssertEqual(ran, number, payload)
+      let next = try await reply(to: nested(64))
+      XCTAssertEqual(next, nested(64), "after \(payload)")
+      XCTAssertEqual(ran, number + 1)
+    }
+    XCTAssertEqual(closes, [])
+    core.unexpose("sensor")
+  }
+
+  @MainActor func testAReplyWithAPayloadThatIsNotConvertedFailsItsCallAndTheNextCallGetsItsReply() async throws {
+    let core = PortalsCore(), host = Peer(on: PeerMedium())
+    let sensor = try await host.accept(Task { try await core.open("sensor", over: host) })
+    var index = 1
+    /// Calls `read`, and replies to it with a payload, as JSON text. Returns the outcome of the call.
+    func read(_ payload: String) async throws -> String {
+      index += 1
+      let reading = Task { await outcome { try await sensor.call("read", timeout: .seconds(5)) } }
+      await until { (host.newest?["queue"] as? [[String: Any]])?.last?["index"] as? Int == index }
+      host.pass(try arrived(host.nextFrame([["reply": index, "payload": 0]]), payload))
+      return await reading.value
+    }
+    for payload in notConverted {
+      let failed = try await read(payload), next = try await read(nested(64))
+      XCTAssertEqual(failed, "failed: the payload cannot be read", payload)
+      XCTAssertEqual(next, nested(64), "after \(payload)")
+    }
+    XCTAssertNil(sensor.endReason)
+    sensor.close()
+  }
+
+  /// The core does not read the payload of the reply to `@enter`.
+  @MainActor func testAReplyToEnterWithAPayloadThatIsNotConvertedOpensTheVisit() async throws {
+    for payload in notConverted {
+      let core = PortalsCore(), host = Peer(on: PeerMedium())
+      let entering = Task { await outcome { try await core.open("sensor", over: host).name } }
+      await until { host.newest != nil }
+      host.pass(try arrived(host.nextFrame([["reply": 1, "payload": 0]]), payload))
+      let entered = await entering.value
+      XCTAssertEqual(entered, #""sensor""#, payload)
+      core.detach(host)
+    }
+  }
+}
+
+/// An array inside other arrays, as JSON text.
+private func nested(_ levels: Int) -> String {
+  String(repeating: "[", count: levels) + String(repeating: "]", count: levels)
+}
+
+/// Returns a frame as it arrives over a medium that carries text, with `payload` instead of the payload 0 in it.
+private func arrived(_ frame: [UInt8]?, _ payload: String) throws -> [UInt8] {
+  let text = try XCTUnwrap(frame.flatMap(JsonPackager.pack))
+  let withPayload = text.replacingOccurrences(of: #""payload":0"#, with: #""payload":"# + payload)
+  return try XCTUnwrap(JsonPackager.unpack(withPayload))
 }
 
 /// Converts hex digits to bytes, two digits per byte.

@@ -15,12 +15,18 @@ typedef void (*portals_send)(void *context, uint32_t link, const uint8_t *frame,
 typedef bool (*portals_allow)(void *context, const portal_event *call);
 portals_core *portals_new(void *context, portals_send send, portals_allow allow); // NULL if out of memory
 void portals_free(portals_core *core);
-// Makes every connection on `link` send its state at the next portal_flush, even one with no
-// unacknowledged entries, which portal_tick skips.
-void portals_say(portals_core *core, uint32_t link);
+// Marks the unacknowledged entries on `link` to be resent at the next portal_flush, as portal_tick does for every link.
+// It is no tick: no visitor becomes quiet by it.
+void portals_resend(portals_core *core, uint32_t link);
+// Ends a connection from this side as portal_close does, with `message` in the ended frame.
+void portals_close(portals_core *core, uint32_t connection, const char *message);
 // Returns whether the core uses `link`: for a connection it entered over it, a visitor whose connection opened
 // over it, or a peer that was accepted over it, has not opened its connection yet, and is not quiet.
 bool portals_stands(portals_core *core, uint32_t link);
+// Returns whether the core holds a connection that accepts frames only from this `who`: the number that portal_arrive
+// got with the frame that began the connection, or with the one that accepted a visit of this side. It holds the
+// connection of a quiet peer too, which portals_stands does not count.
+bool portals_holds(portals_core *core, uint32_t who);
 // The limits the core is built with, which Swift does not see in portals.h: how many names one core can expose
 // at the same time, and how many connections it can hold at the same time, entered and hosted together.
 typedef struct {

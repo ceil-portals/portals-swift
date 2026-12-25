@@ -4,7 +4,7 @@
 import CeilPortals
 import Foundation
 
-/// An env with the five actions of the env type, `observe` included, as the README of the TypeScript env library
+/// A space with the five actions of the space type, `observe` included, as the README of the TypeScript space library
 /// describes them. It keeps each observer by its connection, with the paths that the connection observes, and after
 /// each change it calls `changed` with the path that changed on every observer of that path, of a path above it or of
 /// a path under it, the caller included. An observer whose notification fails with `gone` or `unknown` is removed.
@@ -13,7 +13,7 @@ import Foundation
 /// limits can be set to a number. Its functions are `nudge`, which moves `target` up by its payload, a number, and
 /// returns the new target; `reset`, which sets `target` to 18; and `echo`, which returns its payload. It records every
 /// call it receives, for a test to read.
-@MainActor final class ObservedEnv {
+@MainActor final class ObservedSpace {
   /// The values, by name.
   private(set) var values: [String: Any] = ["celsius": 21.5, "target": 18, "limits": ["low": 5, "high": 30]]
   /// The calls received, in order, each as its action and its payload as JSON, such as `get ["celsius"]`.
@@ -22,7 +22,7 @@ import Foundation
   private(set) var notified = 0
   /// While true, a `get` waits for `release()` before it returns the value that it read when it arrived.
   var holding = false
-  /// Whether `observe` is rejected with `unknown`, as an env without it rejects it. The call is still recorded.
+  /// Whether `observe` is rejected with `unknown`, as a space without it rejects it. The call is still recorded.
   private let refusesObserve: Bool
   private var observers: [ObjectIdentifier: (visitor: Visitor, paths: [[String]])] = [:]
   private var waiting: [CheckedContinuation<Void, Never>] = []
@@ -114,7 +114,7 @@ import Foundation
     ]
   }
 
-  /// Changes the value at the path, as the env's own code does, and notifies the observers of the change.
+  /// Changes the value at the path, as the space's own code does, and notifies the observers of the change.
   func change(_ path: [String], to value: Any) {
     values = Self.placing(value, at: path[...], in: values) as? [String: Any] ?? values
     for (id, observer) in observers
@@ -147,7 +147,7 @@ import Foundation
     path.reduce(values as Any?) { ($0 as? [String: Any])?[$1] }
   }
 
-  /// `value` at the path in `host`, with an object made in place of anything else on the way.
+  /// `value` at the path in `host`, with an object created in place of anything else along the path.
   private static func placing(_ value: Any, at path: ArraySlice<String>, in host: Any?) -> Any {
     guard let name = path.first else { return value }
     var object = host as? [String: Any] ?? [:]
@@ -156,7 +156,7 @@ import Foundation
   }
 }
 
-/// The actions of a thermostat env, whose values are `celsius`, 21.5, and `target`, 18.
+/// The actions of a thermostat space, whose values are `celsius`, 21.5, and `target`, 18.
 @MainActor func thermostat() -> Actions {
   [
     "schema": { _, _ in

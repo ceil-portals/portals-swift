@@ -19,13 +19,13 @@ import XCTest
       ],
       onClose: { _, why in gone.append("\(why)") })
     let away = PortalsCore(), ether = HttpEther(url: portal.url, session: portal.session)
-    let sensor = try await away.enter("sensor", over: ether)
+    let sensor = try await away.open("sensor", over: ether)
     let described = await outcome { try await sensor.call("@describe") }
     let echo = await outcome { try await sensor.call("echo", ["celsius": 21, "where": "kitchen"]) }
     let rename = await outcome { try await sensor.call("rename") }
     sensor.close()
     await until { !gone.isEmpty && ether.runningTasks == 0 }
-    XCTAssertEqual(described, #"{"actions":{},"description":"a sensor","id":"sensor"}"#)
+    XCTAssertEqual(described, #"{"actions":{"echo":{},"rename":{}},"description":"a sensor","id":"sensor"}"#)
     XCTAssertEqual(echo, #"{"celsius":21,"where":"kitchen"}"#)
     XCTAssertEqual(rename, "denied: not yours")
     XCTAssertEqual(gone, ["gone: left"])
@@ -39,12 +39,45 @@ import XCTest
     portal.core.unexpose("sensor")
   }
 
+  func testWithCborEnteringDescribingCallingAnErrorAndLeavingSendTheCoresBytesAsApplicationCbor() async throws {
+    let portal = HttpPortal(format: .cbor)
+    var gone: [String] = []
+    try portal.core.expose(
+      "sensor", over: portal.medium, description: "a sensor", allow: .everyone,
+      actions: [
+        "echo": { payload, _ in payload },
+        "rename": { _, _ in throw PortalError(code: "denied", message: "not yours") },
+      ],
+      onClose: { _, why in gone.append("\(why)") })
+    let away = PortalsCore(), ether = HttpEther(url: portal.url, format: .cbor, session: portal.session)
+    let sensor = try await away.open("sensor", over: ether)
+    let described = await outcome { try await sensor.call("@describe") }
+    let echo = await outcome { try await sensor.call("echo", ["celsius": 21, "where": "kitchen"]) }
+    let rename = await outcome { try await sensor.call("rename") }
+    sensor.close()
+    await until { !gone.isEmpty && ether.runningTasks == 0 }
+    XCTAssertEqual(described, #"{"actions":{"echo":{},"rename":{}},"description":"a sensor","id":"sensor"}"#)
+    XCTAssertEqual(echo, #"{"celsius":21,"where":"kitchen"}"#)
+    XCTAssertEqual(rename, "denied: not yours")
+    XCTAssertEqual(gone, ["gone: left"])
+    XCTAssertEqual(portal.endedFrames, 1)
+    XCTAssertEqual(portal.requests.last?.frame?["error"] as? [String: String], ["code": "gone", "message": "left"])
+    // Every body is a frame in the core's bytes, and none is JSON text.
+    XCTAssertTrue(
+      portal.requests.allSatisfy {
+        $0.contentType == "application/cbor" && $0.frame != nil
+          && (try? JSONSerialization.jsonObject(with: $0.body, options: .fragmentsAllowed)) == nil
+      })
+    XCTAssertEqual(portal.requestsInFlight, 0)
+    portal.core.unexpose("sensor")
+  }
+
   func testARedirectIsNotFollowedAndTheTokenIsNotSentToItsTarget() async throws {
     let portal = HttpPortal()
     portal.statuses = [307]
     try portal.core.expose("sensor", over: portal.medium, allow: .everyone)
     let away = PortalsCore(), ether = HttpEther(url: portal.url, token: { "secret" }, session: portal.session)
-    let sensor = try await away.enter("sensor", over: ether)
+    let sensor = try await away.open("sensor", over: ether)
     sensor.close()
     await until { ether.runningTasks == 0 }
     XCTAssertEqual(portal.requests.first?.response, "")
@@ -66,7 +99,7 @@ import XCTest
         }
       ])
     let away = PortalsCore(), ether = HttpEther(url: portal.url, session: portal.session)
-    let sensor = try await away.enter("sensor", over: ether)
+    let sensor = try await away.open("sensor", over: ether)
     var read: String?
     Task { read = await outcome { try await sensor.call("read") } }
     await until { reading != nil }
@@ -89,7 +122,7 @@ import XCTest
     try portal.core.expose("sensor", over: portal.medium, allow: .everyone, onOpen: { visitor = $0 })
     let away = PortalsCore(), ether = HttpEther(url: portal.url, session: portal.session)
     var told: [String] = []
-    _ = try await away.enter("sensor", over: ether, onClose: { told.append("\($0)") })
+    _ = try await away.open("sensor", over: ether, onClose: { told.append("\($0)") })
     await until { portal.heldRequests == 1 }
     let requestsBefore = portal.requests.count
     visitor?.close()
@@ -101,15 +134,47 @@ import XCTest
   }
 
   func testAPortalThatRejectsTheClientEndsTheEtherWithTheStatusAndNoRequestFollows() async throws {
-    for status in [401, 403, 404] {
+    for status in [401, 403, 404, 415] {
       let portal = HttpPortal()
       portal.statuses = [status]
       try portal.core.expose("sensor", over: portal.medium, allow: .everyone)
       let away = PortalsCore(), ether = HttpEther(url: portal.url, session: portal.session)
       var entered = "entered"
-      do { _ = try await away.enter("sensor", over: ether) } catch { entered = "\(error)" }
+      do { _ = try await away.open("sensor", over: ether) } catch { entered = "\(error)" }
       await until { ether.runningTasks == 0 && portal.requestsInFlight == 0 }
-      XCTAssertEqual(entered, "gone: the portal rejects this client: HTTP \(status)")
+      XCTAssertEqual(entered, "denied: the portal rejects this client: HTTP \(status)")
+      XCTAssertEqual(portal.requests.count, 1)
+      XCTAssertEqual(ether.runningTasks, 0)
+      portal.core.unexpose("sensor")
+    }
+  }
+
+  /// The portal accepts the visitor, and rejects its next request. A call that waits when its connection ends gets
+  /// `gone`, whatever the code of the connection's error.
+  func testAPortalThatRejectsTheClientLaterEndsTheConnectionWithDenied() async throws {
+    for status in [401, 403, 404, 415] {
+      let portal = HttpPortal(), away = PortalsCore(), ether = HttpEther(url: portal.url, session: portal.session)
+      try portal.core.expose("sensor", over: portal.medium, allow: .everyone, actions: ["read": { _, _ in 21 }])
+      var closes: [String] = []
+      let sensor = try await away.open("sensor", over: ether, onClose: { closes.append("\($0)") })
+      portal.statuses = [status]
+      let read = await outcome { try await sensor.call("read") }
+      XCTAssertEqual(read, "gone: the portal rejects this client: HTTP \(status)")
+      XCTAssertEqual(closes, ["denied: the portal rejects this client: HTTP \(status)"])
+      XCTAssertEqual(sensor.endReason?.code, "denied")
+      portal.core.unexpose("sensor")
+    }
+  }
+
+  func testAPortalThatDoesNotReadTheFormatOfTheEtherEndsItWith415AndNoRequestFollows() async throws {
+    for (format, portalFormat) in [(HttpEther.Format.cbor, HttpEther.Format.json), (.json, .cbor)] {
+      let portal = HttpPortal(format: portalFormat)
+      try portal.core.expose("sensor", over: portal.medium, allow: .everyone)
+      let away = PortalsCore(), ether = HttpEther(url: portal.url, format: format, session: portal.session)
+      var entered = "entered"
+      do { _ = try await away.open("sensor", over: ether) } catch { entered = "\(error)" }
+      await until { ether.runningTasks == 0 && portal.requestsInFlight == 0 }
+      XCTAssertEqual(entered, "denied: the portal rejects this client: HTTP 415")
       XCTAssertEqual(portal.requests.count, 1)
       XCTAssertEqual(ether.runningTasks, 0)
       portal.core.unexpose("sensor")
@@ -122,7 +187,7 @@ import XCTest
     try portal.core.expose("sensor", over: portal.medium, allow: .everyone)
     let away = PortalsCore(), ether = HttpEther(url: portal.url, session: portal.session)
     let start = ContinuousClock.now
-    let sensor = try await away.enter("sensor", over: ether)
+    let sensor = try await away.open("sensor", over: ether)
     let elapsed = ContinuousClock.now - start
     sensor.close()
     await until { ether.runningTasks == 0 }
@@ -137,7 +202,7 @@ import XCTest
     portal.lengths = [1_048_577, 1_048_576]  // the reply to @enter: 1 byte over the limit, then exactly at the limit
     try portal.core.expose("sensor", over: portal.medium, allow: .everyone)
     let away = PortalsCore(), ether = HttpEther(url: portal.url, session: portal.session)
-    let sensor = try await away.enter("sensor", over: ether)
+    let sensor = try await away.open("sensor", over: ether)
     sensor.close()
     await until { ether.runningTasks == 0 }
     let bodies = portal.requests.map(\.text)
@@ -160,7 +225,7 @@ import XCTest
         requested += 1
         return "t\(requested)"
       }, session: portal.session)
-    let sensor = try await away.enter("sensor", over: ether)
+    let sensor = try await away.open("sensor", over: ether)
     _ = try await sensor.call("@describe")
     sensor.close()
     await until { ether.runningTasks == 0 }
@@ -176,7 +241,7 @@ import XCTest
       HttpEther(url: portal.url, token: { nil }, session: portal.session),
     ]
     for withoutToken in ethersWithoutToken {
-      try await away.enter("sensor", over: withoutToken).close()
+      try await away.open("sensor", over: withoutToken).close()
       await until { withoutToken.runningTasks == 0 }
     }
     XCTAssertGreaterThan(portal.requests.count, requestsWithToken)
@@ -189,8 +254,8 @@ import XCTest
     portal.heldNames = ["sensor"]
     for name in ["sensor", "thermostat"] { try portal.core.expose(name, over: portal.medium, allow: .everyone) }
     let away = PortalsCore(), ether = HttpEther(url: portal.url, session: portal.session)
-    let sensor = try await away.enter("sensor", over: ether)
-    let thermostat = try await away.enter("thermostat", over: ether)
+    let sensor = try await away.open("sensor", over: ether)
+    let thermostat = try await away.open("thermostat", over: ether)
     /// The number of requests to a name, not counting the first `skipped` requests.
     func requests(to name: String, after skipped: Int) -> Int {
       portal.requests.dropFirst(skipped).filter { $0.frame?["to"] as? String == name }.count
@@ -216,14 +281,14 @@ import XCTest
     portal.heldNames = ["sensor"]
     for name in ["sensor", "thermostat"] { try portal.core.expose(name, over: portal.medium, allow: .everyone) }
     let away = PortalsCore(), ether = HttpEther(url: portal.url, session: portal.session)
-    let sensor = try await away.enter("sensor", over: ether)
-    let thermostat = try await away.enter("thermostat", over: ether)
+    let sensor = try await away.open("sensor", over: ether)
+    let thermostat = try await away.open("thermostat", over: ether)
     await until { portal.heldRequests == 1 }  // sensor's request is held, and thermostat is polled
     away.detach(ether)
     await until { portal.requestsInFlight == 0 && ether.runningTasks == 0 }
     XCTAssertEqual(portal.requestsInFlight, 0)
     XCTAssertEqual(ether.runningTasks, 0)
-    XCTAssertEqual([sensor.over?.code, thermostat.over?.code], ["gone", "gone"])
+    XCTAssertEqual([sensor.endReason?.code, thermostat.endReason?.code], ["gone", "gone"])
     for name in ["sensor", "thermostat"] { portal.core.unexpose(name) }
   }
 
@@ -234,7 +299,7 @@ import XCTest
     do {
       let away = PortalsCore(), ether = HttpEther(url: portal.url, session: portal.session)
       released = ether
-      let sensor = try await away.enter("sensor", over: ether)
+      let sensor = try await away.open("sensor", over: ether)
       await until { portal.requests.count == 2 && portal.requests.last?.response != nil }
       try? await Task.sleep(for: .milliseconds(200))  // the ether has handled the response, and waits to poll
       sensor.close()
@@ -252,7 +317,7 @@ import XCTest
     portal.heldNames = ["sensor"]
     try portal.core.expose("sensor", over: portal.medium, allow: .everyone, actions: ["read": { _, _ in 21 }])
     let away = PortalsCore(), ether = HttpEther(url: portal.url, session: portal.session)
-    let sensor = try await away.enter("sensor", over: ether)
+    let sensor = try await away.open("sensor", over: ether)
     await until { portal.heldRequests == 1 }
     let heldRequest = portal.requests.last
     let read = await outcome { try await sensor.call("read", timeout: .seconds(5)) }
@@ -333,6 +398,97 @@ import XCTest
     // response, and without the delay the second request would arrive about 200 ms after `failedAt`.
     XCTAssertGreaterThanOrEqual(ContinuousClock.now - failedAt, .milliseconds(800))
     XCTAssertEqual(portal.requests.map(\.text), [enterFrame, callFrame].map { JsonPackager.pack($0)! })
+    ether.detach()
+    await until { ether.runningTasks == 0 && portal.requestsInFlight == 0 }
+    XCTAssertEqual(ether.runningTasks, 0)
+  }
+
+  /// Tests the ether without a core: a frame is passed to `send` directly. The portal responds to the first request
+  /// with `200` and an empty body, and holds the second one.
+  func testWithCborAnEmptyResponseBodyCallsNothingAndTheConnectionIsStillPolled() async {
+    let portal = HttpPortal(format: .cbor)
+    portal.statuses = [200, 0]
+    let ether = HttpEther(url: portal.url, format: .cbor, session: portal.session)
+    var received: [[UInt8]] = []
+    ether.attach(receive: { received.append($0) }, ended: { _ in })
+    let enterFrame = JsonPackager.unpack(
+      #"{"from":"a1","to":"sensor","sync":0,"queue":[{"index":1,"call":"@enter"}]}"#)!
+    ether.send(enterFrame)
+    await until { portal.requests.count == 2 }
+    XCTAssertEqual(portal.requests.first?.response, "")
+    XCTAssertEqual(received, [])
+    XCTAssertEqual(portal.requests.map(\.body), [Data(enterFrame), Data(enterFrame)])
+    ether.detach()
+    await until { ether.runningTasks == 0 && portal.requestsInFlight == 0 }
+    XCTAssertEqual(ether.runningTasks, 0)
+  }
+
+  /// Tests the ether without a core: a frame is passed to `send` directly. The portal responds to the first request
+  /// with `200` and an empty body, and holds the second one.
+  func testWithAShortPollIntervalAnIdleConnectionIsPolledAfterThatInterval() async {
+    let portal = HttpPortal()
+    portal.statuses = [200, 0]
+    let ether = HttpEther(url: portal.url, session: portal.session, pollInterval: .milliseconds(200))
+    ether.attach(receive: { _ in }, ended: { _ in })
+    let enterFrame = JsonPackager.unpack(
+      #"{"from":"a1","to":"sensor","sync":0,"queue":[{"index":1,"call":"@enter"}]}"#)!
+    ether.send(enterFrame)
+    await until { portal.requests.first?.response != nil }
+    let respondedAt = ContinuousClock.now
+    await until { portal.requests.count == 2 }
+    // `respondedAt` was read up to one polling interval of `until` after the response.
+    let elapsed = ContinuousClock.now - respondedAt
+    XCTAssertGreaterThanOrEqual(elapsed, .milliseconds(150))
+    XCTAssertLessThan(elapsed, .milliseconds(800))
+    XCTAssertEqual(portal.requests.map(\.text), [enterFrame, enterFrame].map { JsonPackager.pack($0)! })
+    ether.detach()
+    await until { ether.runningTasks == 0 && portal.requestsInFlight == 0 }
+    XCTAssertEqual(ether.runningTasks, 0)
+  }
+
+  /// Tests the ether without a core: a frame is passed to `send` directly. The first request fails, and the portal
+  /// holds the second one.
+  func testWithAShortRetryDelayTheFrameOfAFailedRequestIsSentAgainAfterThatDelay() async {
+    let portal = HttpPortal()
+    portal.statuses = [500, 0]
+    let ether = HttpEther(url: portal.url, session: portal.session, retryDelay: .milliseconds(200))
+    ether.attach(receive: { _ in }, ended: { _ in })
+    let enterFrame = JsonPackager.unpack(
+      #"{"from":"a1","to":"sensor","sync":0,"queue":[{"index":1,"call":"@enter"}]}"#)!
+    ether.send(enterFrame)
+    await until { portal.requests.first?.response != nil }
+    let failedAt = ContinuousClock.now
+    await until { portal.requests.count == 2 }
+    // `failedAt` was read up to one polling interval of `until` after the response.
+    let elapsed = ContinuousClock.now - failedAt
+    XCTAssertGreaterThanOrEqual(elapsed, .milliseconds(150))
+    XCTAssertLessThan(elapsed, .milliseconds(800))
+    XCTAssertEqual(portal.requests.map(\.text), [enterFrame, enterFrame].map { JsonPackager.pack($0)! })
+    ether.detach()
+    await until { ether.runningTasks == 0 && portal.requestsInFlight == 0 }
+    XCTAssertEqual(ether.runningTasks, 0)
+  }
+
+  /// Tests the ether without a core: a frame is passed to `send` directly. The portal holds both requests without a
+  /// response.
+  func testWithAShortRequestTimeoutARequestWithoutAResponseFailsAfterThatTimeAndItsFrameIsSentAgain() async {
+    let portal = HttpPortal()
+    portal.statuses = [0, 0]
+    let ether = HttpEther(url: portal.url, session: portal.session, requestTimeout: .milliseconds(300))
+    ether.attach(receive: { _ in }, ended: { _ in })
+    let enterFrame = JsonPackager.unpack(
+      #"{"from":"a1","to":"sensor","sync":0,"queue":[{"index":1,"call":"@enter"}]}"#)!
+    ether.send(enterFrame)
+    await until { portal.requests.count == 1 }
+    let arrivedAt = ContinuousClock.now
+    await until { portal.requests.first?.cancelled == true }
+    // The timeout starts before the request reaches the portal, and `arrivedAt` was read up to one polling interval
+    // of `until` after it did.
+    let elapsed = ContinuousClock.now - arrivedAt
+    await until { portal.requests.count == 2 }
+    XCTAssertGreaterThanOrEqual(elapsed, .milliseconds(200))
+    XCTAssertLessThan(elapsed, .milliseconds(800))
+    XCTAssertEqual(portal.requests.map(\.text), [enterFrame, enterFrame].map { JsonPackager.pack($0)! })
     ether.detach()
     await until { ether.runningTasks == 0 && portal.requestsInFlight == 0 }
     XCTAssertEqual(ether.runningTasks, 0)

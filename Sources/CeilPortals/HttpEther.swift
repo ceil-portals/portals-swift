@@ -4,10 +4,13 @@
 import CPortals
 import Foundation
 
-/// An ether that connects to a portal over HTTP as a visitor, as defined by the "Over HTTP" section of the paradigm.
+/// An ether that connects to a portal over HTTP as a visitor, as described by the "Over HTTP" section of the paradigm.
 /// The portal is the host, and this side enters the names that it exposes. Each frame is sent as the body of one
-/// `POST` request to the portal's address, as JSON text (see `JsonPackager`) with `Content-Type: application/json`,
-/// and each response carries at most one frame back. A frame that has no JSON form is not sent.
+/// `POST` request to the portal's address, packed in the ether's format, and each response carries at most one frame
+/// back, packed in the same format. With `.json`, a frame is sent as JSON text (see `JsonPackager`) with
+/// `Content-Type: application/json`, and a frame that has no JSON form is not sent. With `.cbor`, the bytes that the
+/// core passes to `send` are the body, unchanged, with `Content-Type: application/cbor`, and the body of a response
+/// is passed to `receive` unchanged, unless it is empty.
 ///
 /// - Each connection, identified by the `from` and `to` of its frames, has at most one request in flight. A frame that
 ///   carries entries is sent immediately: it replaces the in-flight request, which is cancelled. No entry is lost,
@@ -16,24 +19,36 @@ import Foundation
 ///   in-flight request, and is replaced by a newer frame if one is passed to `send` while it waits. A frame that is
 ///   identical to the in-flight one is ignored. The ended frame is sent immediately, and is resent only while its
 ///   request fails.
-/// - A frame from the portal arrives only in a response, so the ether polls: 1 second after a connection's last
-///   response, if no frame is waiting, it sends the connection's newest frame again. Polling stops when the
-///   connection's ended frame has been sent, or when a response carries the ended frame. The request timeout is 90
-///   seconds, which allows a portal to hold a request open for up to 60 seconds before it responds (long polling).
+/// - A frame from the portal arrives only in a response, so the ether polls: if no frame is waiting, it sends a
+///   connection's newest frame again `pollInterval` after the connection's last response, 1 second by default.
+///   Polling stops when the connection's ended frame has been sent, or when a response carries the ended frame. The
+///   request timeout is `requestTimeout`, 90 seconds by default, which allows a portal to hold a request open for up
+///   to 60 seconds before it responds (long polling).
 /// - Only the body of a `2xx` response is read, and at most 1,048,576 bytes of it. A longer body is discarded, and the
 ///   response is then handled like a response with an empty body.
-/// - A request fails if the status of its response is not `2xx`, `401`, `403` or `404`, or if no response arrives. The
-///   connection's newest frame is sent again 1 second later, and a frame that is passed to `send` in the meantime
-///   waits until then. Redirects are never followed, so the token is sent only to the portal's address: a request
-///   that gets a redirect response fails.
-/// - `401`, `403` or `404` means that the portal rejects this client. The ether sends no further requests, and ends
-///   with a reason that includes the status.
+/// - A request fails if the status of its response is not `2xx`, `401`, `403`, `404` or `415`, or if no response
+///   arrives. The connection's newest frame is sent again after `retryDelay`, 1 second by default, and a frame that
+///   is passed to `send` in the meantime waits until then. Redirects are never followed, so the token is sent only to
+///   the portal's address: a request that gets a redirect response fails.
+/// - `401`, `403`, `404` or `415` means that the portal rejects this client. A portal responds with `415` if it does
+///   not read frames packed in the ether's format. The ether sends no further requests, and every connection on it ends
+///   with `denied` and a message that includes the status.
 ///
 /// The ether runs on the main actor. `who` is empty.
-@MainActor public final class HttpEther: PortalsEther {
+@MainActor public final class HttpEther: PortalsEther, RejectableEther {
+  /// How a frame is packed in the body of a request or a response.
+  public enum Format: Sendable {
+    /// JSON text, converted with `JsonPackager`, with `Content-Type: application/json`.
+    case json
+    /// The bytes that the core packs, the paradigm's CBOR form, unchanged, with `Content-Type: application/cbor`.
+    case cbor
+  }
+
   private let url: URL
+  private let format: Format
   private let token: (@MainActor () async -> String?)?
   private let session: URLSession
+  private let pollInterval, retryDelay, requestTimeout: Duration
   private var receive: (@MainActor ([UInt8]) -> Void)?  // while attached
   private var ended: (@MainActor (String) -> Void)?  // while attached
   /// The connections that are polled, or whose ended frame is being sent, keyed by the `from` and `to` of their
@@ -47,14 +62,30 @@ import Foundation
   ///
   /// - Parameters:
   ///   - url: The portal's address, such as `https://example.com/portal`. Every request is sent to it.
+  ///   - format: How the frames in the bodies of the requests and responses are packed: `.json` for JSON text, or
+  ///     `.cbor` for the core's bytes, unchanged. The portal must read the same format. The default is `.json`.
   ///   - token: Called before every request. The value that it returns is sent as `Authorization: Bearer <token>`.
   ///     If it returns nil, the request has no `Authorization` header. The default is nil: no request then has an
   ///     `Authorization` header.
   ///   - session: The session that sends the requests. The default is `URLSession.shared`.
-  public init(url: URL, token: (@MainActor () async -> String?)? = nil, session: URLSession = .shared) {
+  ///   - pollInterval: The delay between a connection's last response and its next poll, when no frame is waiting to
+  ///     be sent. The default is 1 second.
+  ///   - retryDelay: The delay before the connection's newest frame is sent again after a failed request. The default
+  ///     is 1 second.
+  ///   - requestTimeout: How long a request waits for its response before it fails. It must be longer than the time
+  ///     that the portal holds a request open (long polling): the default of 90 seconds allows a hold of up to 60
+  ///     seconds.
+  public init(
+    url: URL, format: Format = .json, token: (@MainActor () async -> String?)? = nil, session: URLSession = .shared,
+    pollInterval: Duration = .seconds(1), retryDelay: Duration = .seconds(1), requestTimeout: Duration = .seconds(90)
+  ) {
     self.url = url
+    self.format = format
     self.token = token
     self.session = session
+    self.pollInterval = pollInterval
+    self.retryDelay = retryDelay
+    self.requestTimeout = requestTimeout
   }
 
   public func attach(receive: @escaping @MainActor ([UInt8]) -> Void, ended: @escaping @MainActor (String) -> Void) {
@@ -63,12 +94,13 @@ import Foundation
   }
 
   public func send(_ frame: [UInt8]) {
-    guard receive != nil, let text = JsonPackager.pack(frame), let head = frameHead(of: frame) else { return }
+    let body = format == .cbor ? Data(frame) : JsonPackager.pack(frame).map { Data($0.utf8) }
+    guard receive != nil, let body, let head = frameHead(of: frame) else { return }
     let connection = connections[head.key] ?? Connection()
     // Nothing is sent after a connection's ended frame, and a frame that is identical to the in-flight one is ignored.
-    guard !connection.isEnded, text != connection.inFlight else { return }
+    guard !connection.isEnded, body != connection.inFlight else { return }
     connections[head.key] = connection
-    connection.newest = text
+    connection.newest = body
     connection.isSent = false
     connection.isEnded = head.isEnded
     // The frame is sent immediately if the connection has no task, if its task is waiting to poll, if the frame is
@@ -132,7 +164,12 @@ import Foundation
     connection.inFlight = nil
     switch response.status {
     case 200..<300:
-      let frame = String(data: response.body, encoding: .utf8).flatMap(JsonPackager.unpack)
+      let frame: [UInt8]? =
+        switch format {
+        case .json: String(data: response.body, encoding: .utf8).flatMap(JsonPackager.unpack)
+        // Empty bytes passed to `receive` would make the core resend what is not acknowledged on the ether.
+        case .cbor: response.body.isEmpty ? nil : [UInt8](response.body)
+        }
       // The connection has ended if its ended frame was sent, or if the response carries the ended frame.
       let hasEnded = connection.isEnded || frame.flatMap(frameHead(of:))?.isEnded == true
       if hasEnded { connections[key] = nil }
@@ -140,26 +177,26 @@ import Foundation
       guard !hasEnded, !Task.isCancelled, connections[key] === connection else { return nil }
       guard connection.isSent else { return .zero }  // a frame was passed to `send` in the meantime
       connection.phase = .pollDelay
-      return .seconds(1)
-    case 401, 403, 404:
+      return pollInterval
+    case 401, 403, 404, 415:
       end("the portal rejects this client: HTTP \(response.status)")
       return nil
     default:
       connection.phase = .retryDelay
-      return .seconds(1)
+      return retryDelay
     }
   }
 
-  /// Sends one frame, as text, in a `POST` request.
+  /// Sends one frame, packed in the ether's format, as the body of a `POST` request.
   ///
   /// - Returns: The status and the body of the response. The status is 0 if no response arrived, and a body longer
   ///   than 1,048,576 bytes is returned empty (see `Exchange`).
-  private func post(_ text: String) async -> (status: Int, body: Data) {
-    var request = URLRequest(url: url, timeoutInterval: 90)
+  private func post(_ body: Data) async -> (status: Int, body: Data) {
+    var request = URLRequest(url: url, timeoutInterval: requestTimeout / .seconds(1))
     request.httpMethod = "POST"
-    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    request.setValue(format == .cbor ? "application/cbor" : "application/json", forHTTPHeaderField: "Content-Type")
     if let token = await token?() { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
-    request.httpBody = Data(text.utf8)
+    request.httpBody = body
     guard !Task.isCancelled else { return (0, Data()) }
     return await Exchange().run(request, in: session)
   }
@@ -188,12 +225,12 @@ import Foundation
     case retryDelay
   }
 
-  /// The connection's newest frame, as JSON text. The next request carries it.
-  var newest = ""
+  /// The body of the connection's newest frame, packed in the ether's format. The next request carries it.
+  var newest = Data()
   /// Whether a request has carried `newest`.
   var isSent = false
-  /// The text of the frame that the in-flight request carries, or nil if no request is in flight.
-  var inFlight: String?
+  /// The body of the in-flight request, or nil if no request is in flight.
+  var inFlight: Data?
   /// Whether `newest` is the ended frame. The connection is then not polled.
   var isEnded = false
   var phase = Phase.requesting

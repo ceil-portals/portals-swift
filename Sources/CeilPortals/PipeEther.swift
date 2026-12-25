@@ -4,7 +4,10 @@
 import Foundation
 
 /// An ether to a program on this computer, over two named pipes. Each frame is prefixed with its length
-/// as a 2-byte big-endian integer.
+/// as a 2-byte big-endian integer. An empty frame that arrives is skipped.
+///
+/// At most 64 arrived frames wait for the main actor. While that many wait, the ether reads nothing more. At most 4,096
+/// frames wait to be written: one more ends the ether, with the reason `the other end does not read`.
 @MainActor public final class PipeEther: PortalsEther {
   private let toProgram, fromProgram: String
   private var pipes: Pipes?  // while attached
@@ -47,8 +50,8 @@ import Foundation
   }
 }
 
-/// An ether to a device on a USB serial port, over the single port in raw mode, using the same framing as
-/// `PipeEther`: each frame is prefixed with its length as a 2-byte big-endian integer.
+/// An ether to a device on a USB serial port, over the single port in raw mode, using the same framing and the same
+/// limits as `PipeEther`: each frame is prefixed with its length as a 2-byte big-endian integer.
 @MainActor public final class UsbEther: PortalsEther {
   private let port: String
   private var pipes: Pipes?  // while attached
@@ -118,6 +121,19 @@ private func openPipe(_ path: String, _ mode: Int32) throws -> Int32 {
   throw PortalError(code: "failed", message: "\(path): \(String(cString: strerror(error)))")
 }
 
+/// How many arrived frames can wait for the main queue. While that many wait, the reading thread reads nothing more,
+/// and the other end has to wait.
+private let maxArrived = 64
+
+/// How many frames can wait to be written. At the end of a run of the main actor, the core sends at most one frame for
+/// each connection, and the queue of a connection has space for about 2,000 calls that are not acknowledged. So the
+/// calls of one connection do not reach this limit, even if each of them is made in a separate run before the other end
+/// reads the first frame.
+private let maxUnwritten = 4_096
+
+/// The reason that an ether ends with when a frame is sent while `maxUnwritten` frames wait to be written.
+let notReading = "the other end does not read"
+
 /// The two ends, shared by the thread that reads and the queue that writes. Only the thread closes the
 /// reading end, and it reads regardless of what `poll` reports: on macOS, `poll` never reports that the
 /// writer of a named pipe has closed it, only a read does, and a close waits for a read in progress on the
@@ -129,8 +145,10 @@ final class Pipes: @unchecked Sendable {
   let receive: @MainActor ([UInt8]) -> Void
   let ended: @MainActor (String) -> Void
   let writes = DispatchQueue(label: "PipeEther")
-  let lock = NSLock()
-  var closed = false, over = false  // guarded by `lock`
+  let lock = NSCondition()  // signalled when an arrived frame stops waiting
+  var closed = false, endReason: String?  // `endReason` is why the ether ended on its own; guarded by `lock`
+  private(set) var arrived = 0  // how many arrived frames wait for the main queue; guarded by `lock`
+  private(set) var unwritten: [[UInt8]] = []  // the frames that wait to be written; guarded by `lock`
   var shut = false  // the writing end is closed; used on `writes` only
 
   init(
@@ -150,7 +168,7 @@ final class Pipes: @unchecked Sendable {
     var buffer: [UInt8] = [], chunk = [UInt8](repeating: 0, count: 1 << 16)
     var started = otherEndOpen
     let opening = DispatchTime.now() + .seconds(3)  // how long the program has to open its end
-    while !lock.withLock({ closed || over }) {
+    while !lock.withLock({ closed || endReason != nil }) {
       var ready = pollfd(fd: input, events: Int16(POLLIN), revents: 0)
       _ = poll(&ready, 1, 100)  // returns when bytes arrive, or after 100 ms
       let count = chunk.withUnsafeMutableBytes { Darwin.read(input, $0.baseAddress, $0.count) }
@@ -168,17 +186,41 @@ final class Pipes: @unchecked Sendable {
         guard buffer.count - at - 2 >= length else { break }
         let frame = Array(buffer[at + 2 ..< at + 2 + length])
         at += 2 + length
-        DispatchQueue.main.async { MainActor.assumeIsolated { self.receive(frame) } }
+        // An empty frame passed to `receive` would make the core resend what is not acknowledged on the ether.
+        if !frame.isEmpty { pass(frame) }
       }
       buffer.removeFirst(at)
     }
   }
 
-  /// Writes the frame, prefixed with its length, complete and in order, off the main thread.
+  /// Passes an arrived frame to `receive` on the main queue. Waits first while `maxArrived` frames wait there.
+  private func pass(_ frame: [UInt8]) {
+    lock.withLock {
+      while arrived == maxArrived { lock.wait() }
+      arrived += 1
+    }
+    DispatchQueue.main.async { [self] in
+      lock.withLock {
+        arrived -= 1
+        lock.signal()
+      }
+      MainActor.assumeIsolated { receive(frame) }
+    }
+  }
+
+  /// Writes the frame, prefixed with its length, complete and in order, off the main thread. If `maxUnwritten` frames
+  /// wait already, the ether ends instead, and none of them is written.
   func send(_ frame: [UInt8]) {
     guard frame.count <= 0xFFFF else { return }  // the length is two bytes
     let bytes = [UInt8(frame.count >> 8), UInt8(frame.count & 0xFF)] + frame
+    let isFull = lock.withLock {
+      let isFull = unwritten.count == maxUnwritten
+      if isFull { unwritten = [] } else { unwritten.append(bytes) }
+      return isFull
+    }
+    if isFull { return end(notReading) }
     writes.async { [self] in
+      guard let bytes = lock.withLock({ unwritten.isEmpty ? nil : unwritten.removeFirst() }) else { return }
       var at = 0
       while !shut && at < bytes.count {
         let count = bytes[at...].withUnsafeBytes { Darwin.write(output, $0.baseAddress, $0.count) }
@@ -194,9 +236,14 @@ final class Pipes: @unchecked Sendable {
   }
 
   /// Frames sent before are still written, then the writing end is closed; the thread closes the reading
-  /// end. The wait for those frames is at most 200 ms.
+  /// end. The wait for those frames is at most 200 ms. There is no wait if the ether has ended because the other end
+  /// does not read.
   func close() {
-    lock.withLock { closed = true }
+    let reason = lock.withLock {
+      closed = true
+      return endReason
+    }
+    if reason == notReading { return }
     let done = DispatchSemaphore(value: 0)
     writes.async { [self] in
       shutOutput()
@@ -208,8 +255,8 @@ final class Pipes: @unchecked Sendable {
   /// Called when the ether ends on its own. `ended` is called once, and not after a detach.
   private func end(_ reason: String) {
     let first = lock.withLock { () -> Bool in
-      defer { over = true }
-      return !over
+      defer { endReason = endReason ?? reason }
+      return endReason == nil
     }
     guard first else { return }
     writes.async { [self] in shutOutput() }

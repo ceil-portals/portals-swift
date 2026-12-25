@@ -6,19 +6,29 @@ import Foundation
 // JSON values as Foundation represents them, and the CBOR bytes a payload carries: null, true and false,
 // integers, other numbers as 64-bit floats, strings, arrays, and maps with string keys.
 
+/// How many levels deep arrays and maps can be nested in a value, as in the JSON packager. A byte string is one level,
+/// because it is read as an array. Both directions use the stack for each level, and the other side decides how deep a
+/// payload is nested.
+private let maxDepth = 64
+
 /// Packs a value as the bytes of a payload. Every number is in its shortest form, because the other
 /// side may compare bytes, and the keys of a map are sorted.
+///
+/// - Throws: `failed` if the value holds anything else, or is nested deeper than 64 levels.
 func pack(_ value: Any) throws -> [UInt8] {
   var out: [UInt8] = []
-  try write(value, into: &out)
+  try write(value, into: &out, depth: 0)
   return out
 }
 
-private func write(_ value: Any, into out: inout [UInt8]) throws {
+private func write(_ value: Any, into out: inout [UInt8], depth: Int) throws {
   func head(_ major: UInt8, _ number: UInt64) {
     let size = number < 24 ? 0 : number < 0x100 ? 1 : number < 0x1_0000 ? 2 : number < 0x1_0000_0000 ? 4 : 8
     out.append(major << 5 | (size == 0 ? UInt8(number) : UInt8(24 + size.trailingZeroBitCount)))
     out += withUnsafeBytes(of: number.bigEndian) { Array($0.suffix(size)) }
+  }
+  if depth == maxDepth, value is [Any] || value is [String: Any] {
+    throw PortalError(code: "failed", message: "a value nested deeper than \(maxDepth) levels cannot be sent")
   }
   switch value {
   case is NSNull:
@@ -39,12 +49,12 @@ private func write(_ value: Any, into out: inout [UInt8]) throws {
     out += text.utf8
   case let list as [Any]:
     head(4, UInt64(list.count))
-    for item in list { try write(item, into: &out) }
+    for item in list { try write(item, into: &out, depth: depth + 1) }
   case let map as [String: Any]:
     head(5, UInt64(map.count))
     for (key, item) in map.sorted(by: { $0.key < $1.key }) {
-      try write(key, into: &out)
-      try write(item, into: &out)
+      try write(key, into: &out, depth: depth + 1)
+      try write(item, into: &out, depth: depth + 1)
     }
   default:
     throw PortalError(code: "failed", message: "a value of type \(type(of: value)) cannot be sent")
@@ -53,12 +63,14 @@ private func write(_ value: Any, into out: inout [UInt8]) throws {
 
 /// Unpacks the bytes of a payload as a value. It also reads a 32-bit float, and a byte string as an
 /// array of integers.
+///
+/// - Throws: `failed` if the bytes hold anything else, or a value nested deeper than 64 levels.
 func unpack(_ bytes: [UInt8]) throws -> Any {
   var at = 0
-  return try read(bytes, &at)
+  return try read(bytes, &at, depth: 0)
 }
 
-private func read(_ bytes: [UInt8], _ at: inout Int) throws -> Any {
+private func read(_ bytes: [UInt8], _ at: inout Int, depth: Int) throws -> Any {
   let unreadable = PortalError(code: "failed", message: "the payload cannot be read")
   guard at < bytes.count else { throw unreadable }
   let major = bytes[at] >> 5, info = bytes[at] & 31
@@ -72,6 +84,7 @@ private func read(_ bytes: [UInt8], _ at: inout Int) throws -> Any {
   }
   // A length or a count can never exceed the number of bytes left.
   if (2...5).contains(major) && number > UInt64(bytes.count - at) { throw unreadable }
+  if depth == maxDepth, major == 2 || major == 4 || major == 5 { throw unreadable }
   switch major {
   case 0:
     if let whole = Int(exactly: number) { return whole }
@@ -88,12 +101,12 @@ private func read(_ bytes: [UInt8], _ at: inout Int) throws -> Any {
     at += piece.count
     return String(decoding: piece, as: UTF8.self)
   case 4:
-    return try (0 ..< number).map { _ in try read(bytes, &at) }
+    return try (0 ..< number).map { _ in try read(bytes, &at, depth: depth + 1) }
   case 5:
     var map: [String: Any] = [:]
     for _ in 0 ..< number {
-      guard let key = try read(bytes, &at) as? String else { throw unreadable }
-      map[key] = try read(bytes, &at)
+      guard let key = try read(bytes, &at, depth: depth + 1) as? String else { throw unreadable }
+      map[key] = try read(bytes, &at, depth: depth + 1)
     }
     return map
   case 7 where info == 20: return false

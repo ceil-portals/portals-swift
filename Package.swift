@@ -22,6 +22,8 @@ let package = Package(
     .library(name: "CeilPortals", targets: ["CeilPortals"]),
     // The Bluetooth LE ether, as a separate product, so that an app without Bluetooth does not link CoreBluetooth.
     .library(name: "CeilPortalsBle", targets: ["CeilPortalsBle"]),
+    // End-to-end encryption for an ether that sends its frames through a relay. It depends on no other target.
+    .library(name: "CeilPortalsE2EE", targets: ["CeilPortalsE2EE"]),
   ],
   targets: [
     // The portals core in C: the C library's own files, from its repository, a git submodule in `portals-c`.
@@ -38,10 +40,15 @@ let package = Package(
     .target(
       name: "CeilPortals", dependencies: ["CPortals", "CPortalsJson"], swiftSettings: [.swiftLanguageMode(.v5)]),
     .target(name: "CeilPortalsBle", dependencies: ["CeilPortals"], swiftSettings: [.swiftLanguageMode(.v5)]),
+    .target(name: "CeilPortalsE2EE", swiftSettings: [.swiftLanguageMode(.v5)]),
     .executableTarget(name: "CeilPortalsTry", dependencies: ["CeilPortals"], swiftSettings: [.swiftLanguageMode(.v5)]),
     .executableTarget(
       name: "CeilPortalsChecks", dependencies: ["CeilPortals", "CeilPortalsBle"],
       swiftSettings: [.swiftLanguageMode(.v5)]),
-    .testTarget(name: "CeilPortalsTests", dependencies: ["CeilPortals"], swiftSettings: [.swiftLanguageMode(.v5)]),
+    .testTarget(
+      name: "CeilPortalsTests", dependencies: ["CeilPortals", "CeilPortalsBle"],
+      swiftSettings: [.swiftLanguageMode(.v5)]),
+    .testTarget(
+      name: "CeilPortalsE2EETests", dependencies: ["CeilPortalsE2EE"], swiftSettings: [.swiftLanguageMode(.v5)]),
   ]
 )

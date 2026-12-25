@@ -5,9 +5,10 @@
 import Foundation
 
 /// An ether to a program this side starts, such as `ssh` running a command on another computer, over the program's
-/// standard input and output, using the same framing as `PipeEther`: each frame is prefixed with its length as a
-/// 2-byte big-endian integer. Each line the program writes to its standard error is written to the application's
-/// standard error as it arrives, and when the program exits on its own, the reason is the last non-blank line.
+/// standard input and output, using the same framing and the same limits as `PipeEther`: each frame is prefixed with
+/// its length as a 2-byte big-endian integer. Each line the program writes to its standard error is written to the
+/// application's standard error as it arrives, and when the program exits on its own, the reason is the last non-blank
+/// line.
 @MainActor public final class ProgramEther: PortalsEther {
   private let command: String
   private let arguments: [String]
@@ -90,6 +91,7 @@ import Foundation
     run.pipes = Pipes(
       input: input, output: output, otherEndOpen: true, receive: receive,
       ended: { [weak self, weak run] reason in
+        if reason == notReading { return ended(reason) }
         // The program's output ended. Its last lines may still be arriving, so it is given a moment to exit.
         Task { @MainActor in
           for _ in 0..<20 where process.isRunning { try? await Task.sleep(for: .milliseconds(50)) }
