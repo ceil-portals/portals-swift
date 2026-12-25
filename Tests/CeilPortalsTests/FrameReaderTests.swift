@@ -10,10 +10,11 @@ import XCTest
 /// arrive at a core. Each test passes mutated test cases (see `Mutations.swift`) to one reader, and compares the result
 /// with what the rules require, which it determines without that reader.
 @MainActor final class FrameReaderTests: XCTestCase {
-  /// `JsonPackager.unpack` returns a frame exactly when the text is one by rule 13. Foundation reads the text to decide
-  /// that. Three kinds of text are not compared, because Foundation reads them differently: it uses the first value of
-  /// a key that appears twice, it accepts a comma after the last member of an object or an array, and it rejects a text
-  /// with a number too large for a 64-bit float, which is a frame for the packager.
+  /// `JsonPackager.unpack` returns a frame exactly when the text is one by rules 13 and 20, and the frame is of another
+  /// version exactly when the text is. Foundation reads the text to decide that. Three kinds of text are not compared,
+  /// because Foundation reads them differently: it uses the first value of a key that appears twice, it accepts a comma
+  /// after the last member of an object or an array, and it rejects a text with a number too large for a 64-bit float,
+  /// which is a frame for the packager.
   func testATextUnpacksExactlyWhenItIsAFrameAndTheResultIsAFrame() throws {
     let cases = try Cases().texts, notCompared = #""(from|to|queue|error)".*"\1"|,\s*[}\]]|\d[eE][+-]?\d{3}"#
     var generator = Generator(seed: 1), frames = 0, digest = Digest()
@@ -22,12 +23,16 @@ import XCTest
       if let frame {
         frames += 1
         digest.add(frame)
-        let packed = JsonPackager.pack(frame)  // nil if a part or a payload of the frame cannot be read
+        // nil if a part or a payload of the frame cannot be read, or if the frame is of another version
+        let packed = JsonPackager.pack(frame)
         guard meaning(of: frame) != .noFrame, packed.flatMap(JsonPackager.unpack).flatMap(JsonPackager.pack) == packed
         else { return XCTFail("input \(number) unpacks to \(hex(frame)): \(text.debugDescription)") }
       }
-      if (frame != nil) != isFrame(text), text.range(of: notCompared, options: .regularExpression) == nil {
-        return XCTFail("input \(number) \(frame == nil ? "does not unpack" : "unpacks"): \(text.debugDescription)")
+      if frame.flatMap(isOfAnotherVersion) != isOfAnotherVersion(text),
+        text.range(of: notCompared, options: .regularExpression) == nil
+      {
+        let result = frame.map { "unpacks to \(hex($0))" } ?? "does not unpack"
+        return XCTFail("input \(number) \(result): \(text.debugDescription)")
       }
     }
     print("texts: \(fuzzInputs) inputs, \(frames) unpacked, digest \(digest)")
@@ -119,12 +124,39 @@ import XCTest
     print("packets: \(arrived.count) inputs, \(frames) frames joined, digest \(digest)")
   }
 
+  /// The test cases without mutations: the ones in bytes, from both of the paradigm's files, and the invalid frames,
+  /// which are JSON text. A text that does not unpack arrives as an empty frame, which gets no response.
+  func testACoreReadsEachTestCaseOfTheParadigmAsItsGroupStates() async throws {
+    let cases = try Cases(), medium = PeerMedium(), core = PortalsCore()
+    XCTAssertEqual(cases.lines.map(\.name), cases.frames.map(\.name), "the two files differ in their test cases")
+    for name in exposedNames { try core.expose(name, over: medium, allow: .everyone) }
+    for example in cases.frames + cases.lines {
+      // The groups that are missing here, `dropped` and `drop`, contain no frames.
+      let expected = ["valid": false, "another": true, "other": true][example.group]
+      XCTAssertEqual(isOfAnotherVersion(example.bytes), expected, "\(example.group): \(example.name)")
+      let problem = await problem(delivering: example.bytes, from: Peer(on: medium))
+      XCTAssertNil(problem, "\(example.group): \(example.name)")
+    }
+    var otherVersions = 0
+    for example in cases.texts where example.group == "invalid" {
+      let text = String(decoding: example.bytes, as: UTF8.self), frame = JsonPackager.unpack(text) ?? []
+      if case .first = meaning(of: frame) { XCTFail("begins a connection: \(example.name)") }
+      XCTAssertEqual(isOfAnotherVersion(frame), isOfAnotherVersion(text), example.name)
+      if isOfAnotherVersion(text) == true { otherVersions += 1 }
+      let problem = await problem(delivering: frame, from: Peer(on: medium))
+      XCTAssertNil(problem, example.name)
+    }
+    XCTAssertGreaterThan(otherVersions, 0)
+    for name in exposedNames { core.unexpose(name) }
+  }
+
   /// A core that knows no connection begins one exactly when the first frame of a connection arrives, and responds to
   /// everything else as the rules require (see `Meaning`). Each input arrives from a separate peer, at one core.
   func testAnArrivingFrameBeginsAConnectionExactlyWhenItIsAFirstFrame() async throws {
     let cases = try Cases().frames, medium = PeerMedium(), core = PortalsCore()
     for name in exposedNames { try core.expose(name, over: medium, allow: .everyone) }
-    var generator = Generator(seed: 4), connections = 0, digest = Digest(), last = Peer(on: medium)
+    var generator = Generator(seed: 4), digest = Digest(), last = Peer(on: medium)
+    var connections = 0, otherVersions = 0
     coreNumbers = Generator(seed: 5)
     defer { coreNumbers = nil }
     for number in 1 ... fuzzInputs {
@@ -135,6 +167,7 @@ import XCTest
       guard !last.isAttached else { return XCTFail("before input \(number), an ether with no connection is attached") }
       peer.sent.forEach { digest.add($0) }
       if case .first = meaning { connections += 1 }
+      if case .anotherVersion = meaning { otherVersions += 1 }
       last = peer
     }
     let visitor = Peer(on: medium)
@@ -142,7 +175,9 @@ import XCTest
     XCTAssertTrue(visitor.isAttached, "the core accepts no visitor after the inputs")
     XCTAssertNotEqual(coreNumbers?.state, 5, "the core does not use the random numbers of the test")
     for name in exposedNames { core.unexpose(name) }
-    print("frames: \(fuzzInputs) inputs, \(connections) connections began, digest \(digest)")
+    print(
+      "frames: \(fuzzInputs) inputs, \(connections) connections began, \(otherVersions) of another version, "
+        + "digest \(digest)")
   }
 
   /// `[0, "!", "~", 0, [<[] 1, "@enter">]]`: the list of the entry is empty, and its items follow outside it. The core
@@ -206,7 +241,10 @@ import XCTest
     case .unknownConnection(let from, let to):
       let gone = [0x84, 3] + text(to) + text(from) + [4]  // [3, to, from, 4]
       return sent == [gone] && !peer.isAttached ? nil : "gets \(sent.map(hex)), not gone"
-    case .noFrame, .ended:
+    case .anotherVersion(let from, let to) where isExposed(to):
+      let failed = [0x84, 3] + text(to) + text(from) + [3]  // [3, to, from, 3]
+      return sent == [failed] && !peer.isAttached ? nil : "gets \(sent.map(hex)), not failed"
+    case .noFrame, .ended, .anotherVersion:
       return sent.isEmpty && !peer.isAttached ? nil : "gets \(sent.map(hex)), not nothing"
     }
   }
@@ -215,10 +253,17 @@ import XCTest
 /// The names that the core under test exposes: the hosts of the paradigm's test cases.
 private let exposedNames = ["sensor", "~"]
 
+private func isExposed(_ id: [UInt8]) -> Bool {
+  exposedNames.contains { Array($0.utf8) == id }
+}
+
 /// What a frame is to a core that exposes `exposedNames`, allows everyone, and does not know the frame's connection.
 private enum Meaning: Equatable {
   /// Not a frame. The core drops it (rule 13).
   case noFrame
+  /// A frame of another version. The core responds with the ended frame and `failed` if the frame is addressed to a
+  /// name that it exposes, and does not respond in any other case (rule 20).
+  case anotherVersion(from: [UInt8], to: [UInt8])
   /// The ended frame. The core does not respond to it (rule 10).
   case ended
   /// The first frame of a connection. The core begins the connection, and replies to `@enter` (rule 3).
@@ -229,12 +274,13 @@ private enum Meaning: Equatable {
 
 private func meaning(of bytes: [UInt8]) -> Meaning {
   var frame = Items(rest: bytes[...])
-  guard let items = frame.number(4), items >= 3, let kind = frame.number(0), kind == 0 || kind == 3,
-    let from = frame.string(3), let to = frame.string(3), isId(from), isId(to)
+  guard let items = frame.number(4), items >= 3, let kind = frame.number(0), let from = frame.string(3),
+    let to = frame.string(3), isId(from), isId(to)
   else { return .noFrame }
+  guard kind == 0 || kind == 3 else { return .anotherVersion(from: from, to: to) }
   guard kind == 0 else { return .ended }
-  guard exposedNames.contains(where: { Array($0.utf8) == to }), items >= 5, frame.number(0) == 0,
-    let count = frame.number(4), count >= 1, let first = frame.string(2)
+  guard isExposed(to), items >= 5, frame.number(0) == 0, let count = frame.number(4), count >= 1,
+    let first = frame.string(2)
   else { return .unknownConnection(from: from, to: to) }
   var entry = Items(rest: first[...])
   guard let items = entry.number(4), items >= 2, entry.number(0) == 1, entry.string(3) == Array("@enter".utf8)
@@ -333,12 +379,24 @@ private func text(ofMembers members: [String: String]) -> String {
   "{\(members.sorted { $0.key < $1.key }.map { "\($0.key):\($0.value)" }.joined(separator: ","))}"
 }
 
-/// Whether the text is a frame by rule 13, as Foundation reads it.
-private func isFrame(_ text: String) -> Bool {
+/// Whether the frame is of another version (rule 20), or nil if the bytes are not a frame (rule 13).
+private func isOfAnotherVersion(_ bytes: [UInt8]) -> Bool? {
+  switch meaning(of: bytes) {
+  case .noFrame: nil
+  case .anotherVersion: true
+  default: false
+  }
+}
+
+/// Whether the frame is of another version (rule 20), or nil if the text is not a frame (rule 13). Foundation reads the
+/// text.
+private func isOfAnotherVersion(_ text: String) -> Bool? {
   let object = try? JSONSerialization.jsonObject(with: Data(text.utf8), options: .fragmentsAllowed)
-  guard let frame = object as? [String: Any], let from = frame["from"] as? String, let to = frame["to"] as? String
-  else { return false }
-  return isId(Array(from.utf8)) && isId(Array(to.utf8)) && (frame["queue"] == nil) != (frame["error"] == nil)
+  guard let frame = object as? [String: Any], let from = frame["from"] as? String, let to = frame["to"] as? String,
+    isId(Array(from.utf8)), isId(Array(to.utf8))
+  else { return nil }
+  if frame["v"] != nil { return true }
+  return (frame["queue"] == nil) != (frame["error"] == nil) ? false : nil
 }
 
 private func isId(_ id: [UInt8]) -> Bool {

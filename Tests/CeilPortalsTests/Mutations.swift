@@ -15,16 +15,19 @@ import XCTest
 let fuzzInputs = max(1, ProcessInfo.processInfo.environment["FUZZ_INPUTS"].flatMap { Int($0) } ?? 20_000)
 
 /// One test case: its bytes, and its fields, which are the positions of the bytes that state a length, a count or a
-/// number.
+/// number. A test case of the paradigm also has its group in the paradigm's file, such as `valid`, and its name.
 struct Case {
   let bytes: [UInt8], fields: [Int]
+  var group = "", name = ""
 }
 
-/// The paradigm's test cases, read from `examples.json` in the paradigm's repository: the folder named by the
-/// environment variable `PARADIGM`, or else the folder `portals-paradigm` next to this repository.
+/// The paradigm's test cases, read from `examples.json` and `examples.txt` in the paradigm's repository: the folder
+/// named by the environment variable `PARADIGM`, or else the folder `portals-paradigm` next to this repository.
 struct Cases {
-  /// The valid frames, and the byte strings that are not frames.
+  /// The valid frames, the frames of another version, and the byte strings that are not frames.
   private(set) var frames: [Case] = []
+  /// The same frames and byte strings, from `examples.txt`. Their groups are `valid`, `other` and `drop`.
+  private(set) var lines: [Case] = []
   /// The valid and the invalid frames, as JSON text.
   private(set) var texts: [Case] = []
   /// The payloads of the valid frames and of the replies to `@describe`, and one value of each other kind.
@@ -41,17 +44,27 @@ struct Cases {
       with: Data(contentsOf: paradigm.appendingPathComponent("examples.json"))) as? [String: Any]
     let groups = try XCTUnwrap(examples?["frames"] as? [String: [[String: Any]]])
     let described = try XCTUnwrap((examples?["payloads"] as? [String: Any])?["valid"] as? [[String: Any]])
-    for kind in ["valid", "invalid", "dropped"] {
+    for kind in ["valid", "invalid", "another", "dropped"] {
       for example in try XCTUnwrap(groups[kind]) {
-        if let packed = example["bytes"] as? String { frames.append(Case(packed: Self.bytes(hex: packed))) }
+        let name = example["name"] as? String ?? ""
+        if let packed = example["bytes"] as? String {
+          frames.append(Case(packed: Self.bytes(hex: packed), group: kind, name: name))
+        }
         guard let frame = example["frame"] else { continue }
         let text = [UInt8](try JSONSerialization.data(withJSONObject: frame, options: .sortedKeys))
-        texts.append(Case(bytes: text, fields: text.indices.filter { (0x30 ... 0x39).contains(text[$0]) }))
+        let digits = text.indices.filter { (0x30 ... 0x39).contains(text[$0]) }
+        texts.append(Case(bytes: text, fields: digits, group: kind, name: name))
         let entries = (frame as? [String: Any])?["queue"] as? [[String: Any]] ?? []
         payloads += try entries.compactMap { $0["payload"] }.map { Case(packed: try pack($0, maxDepth: 64)) }
       }
     }
     payloads += try described.compactMap { $0["payload"] }.map { Case(packed: try pack($0, maxDepth: 64)) }
+    let file = try String(contentsOf: paradigm.appendingPathComponent("examples.txt"), encoding: .utf8)
+    // The first line that is not a comment states the version of the frames.
+    lines = file.split(separator: "\n").filter { !$0.hasPrefix("#") }.dropFirst().map { line in
+      let parts = line.split(separator: " ", maxSplits: 2).map(String.init)
+      return Case(packed: Self.bytes(hex: parts[1]), group: parts[0], name: parts[2])
+    }
   }
 
   private static func bytes(hex digits: String) -> [UInt8] {
@@ -63,7 +76,7 @@ struct Cases {
 extension Case {
   /// A test case in CBOR. Its fields are the heads of its items, up to the first one that is not well-formed. An entry
   /// and a payload are items inside a byte string, so the scan continues inside one.
-  init(packed: [UInt8]) {
+  init(packed: [UInt8], group: String = "", name: String = "") {
     var fields: [Int] = [], at = 0
     while at < packed.count {
       let type = packed[at] >> 5, info = Int(packed[at] & 31), size = info < 24 ? 0 : 1 << (info & 3)
@@ -72,7 +85,7 @@ extension Case {
       fields.append(at)
       at += 1 + size + (type == 3 ? number : 0)
     }
-    self.init(bytes: packed, fields: fields)
+    self.init(bytes: packed, fields: fields, group: group, name: name)
   }
 }
 

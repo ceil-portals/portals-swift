@@ -9,7 +9,7 @@ import XCTest
 /// paradigm's repository: the folder named by the environment variable `PARADIGM`, or else the folder
 /// `portals-paradigm` next to this repository.
 final class JsonPackagerTests: XCTestCase {
-  func testEveryValidFrameOfTheParadigmPacksAndUnpacksToTheSameBytesAndNoDropCasePacks() {
+  func testEveryValidFrameOfTheParadigmPacksAndUnpacksToTheSameBytesAndNoOtherOrDropCasePacks() {
     let sibling = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
       .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("portals-paradigm")
     let paradigm = ProcessInfo.processInfo.environment["PARADIGM"].map { URL(fileURLWithPath: $0) } ?? sibling
@@ -31,7 +31,7 @@ final class JsonPackagerTests: XCTestCase {
         XCTAssertNotNil(text, name)
         XCTAssertEqual(text.flatMap(JsonPackager.unpack), bytes, name)
         valid += 1
-      case "drop":
+      case "other", "drop":  // a frame of another version, or bytes that are not a frame
         XCTAssertNil(JsonPackager.pack(bytes), name)
       default:
         XCTFail("not a test case: \(line)")
@@ -46,6 +46,12 @@ final class JsonPackagerTests: XCTestCase {
     let bytes = hex("85006673656e736f7270336131616136653233666535343032310381518419a00303004aa16763656c7369757315")
     XCTAssertEqual(JsonPackager.pack(bytes), text)
     XCTAssertEqual(JsonPackager.unpack(text), bytes)
+  }
+
+  /// Only the key `v` of the frame itself states that the frame is of another version.
+  func testAFrameWithTheKeyVInAPayloadPacksToTheSameText() {
+    let text = #"{"from":"a1","to":"sensor","sync":5,"queue":[{"index":2,"call":"echo","payload":{"v":2}}]}"#
+    XCTAssertEqual(JsonPackager.unpack(text).flatMap(JsonPackager.pack), text)
   }
 
   /// Results close to the largest that `portals_json.h` allows: 3 bytes of a frame for each byte of text, and 15 bytes

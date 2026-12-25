@@ -305,7 +305,7 @@ private func checkNames(_ actions: some Collection<String>) throws {
   /// - Throws: `failed` if the name is not an id, if the name of an action is empty, starts with `@` or contains a null
   ///   character, or if every slot of the core is taken; the error that the ether's `attach` throws, unchanged; and a
   ///   `PortalError` if this side is not accepted, if the connection ends before `open` returns, or when `timeout`
-  ///   expires.
+  ///   expires. Its code is `failed` if a frame of another version arrives from the host.
   public func open(
     _ name: String, over ether: any PortalsEther, description: String = "", type: String? = nil,
     actions: VisitorActions = [:], timeout: Duration = .seconds(10), onClose: (@MainActor (PortalError) -> Void)? = nil

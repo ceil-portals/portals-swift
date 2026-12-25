@@ -12,8 +12,8 @@ public enum JsonPackager {
   /// Packs a frame that the core passed to `send` into JSON text. A reply whose payload has no JSON form is packed as
   /// an error reply instead, with the code `failed` and the message `the value has no JSON form`.
   ///
-  /// - Returns: The text, or nil if the frame has no JSON form. That is the case if the bytes are not a frame, or if
-  ///   the name or the payload of a call in the frame has no JSON form.
+  /// - Returns: The text, or nil if the frame has no JSON form. That is the case if the bytes are not a frame of
+  ///   version 1, or if the name or the payload of a call in the frame has no JSON form.
   public static func pack(_ frame: [UInt8]) -> String? {
     let text = frame.withUnsafeBufferPointer { frame in
       convert(
@@ -28,9 +28,12 @@ public enum JsonPackager {
   /// deeper than the `maxDepth` of the core, or holds a number too large for a 64-bit float, only its call fails, with
   /// `failed`, and the connection stays open.
   ///
+  /// An object with the key `v` is a frame of another version, whatever the value of the key is. The result then has
+  /// the two ids of the frame and nothing else, and the core reads it as a frame of another version.
+  ///
   /// - Returns: The frame, or nil if the text is not a frame. That is the case if the text is not JSON or not an
-  ///   object, if it is nested deeper than 1,024 levels, if its `from` or `to` is not an id, or if it does not have
-  ///   exactly one of `queue` and `error`.
+  ///   object, if it is nested deeper than 1,024 levels, if its `from` or `to` is not an id, or if it has neither `v`
+  ///   nor exactly one of `queue` and `error`.
   public static func unpack(_ text: String) -> [UInt8]? {
     var text = text
     return text.withUTF8 { text in

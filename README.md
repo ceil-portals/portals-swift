@@ -121,6 +121,16 @@ While an ether is attached or a name is exposed, the core resends the entries th
 
 A core stays alive while a variable holds it, or while one of its connections is open. A core that nothing holds is deallocated immediately, and so is everything it exposed: `try PortalsCore().expose(...)` leaves nothing exposed.
 
+## Frames of another version
+
+The core uses version 1 of the frames, and both sides of a connection must use the same version. When a frame of another version arrives, the core reads its two ids, `from` and `to`, and nothing else in it:
+
+- If the frame belongs to a connection, the connection ends with `failed`, and the other side receives the ended frame. An `open` that is still waiting throws `failed`. On an open connection, `onClose` is called with `failed`, and a call that is still waiting throws `gone`. A frame from [another sender](#a-custom-ether-or-medium) is dropped instead, and the connection stays open.
+- If the frame belongs to no connection, and is addressed to a name that the core exposes, the other side receives the ended frame with `failed`. No connection begins, and neither `allow` nor `onOpen` is called.
+- Any other frame of another version is dropped, and the core sends nothing in return.
+
+So a visitor that uses another version cannot enter a name that you expose, and `open` throws `failed` if the host uses a later version. [The paradigm](https://github.com/ceil-portals/portals-paradigm#frames-of-another-version) defines how a frame states that it is of another version.
+
 ## End-to-end encryption
 
 The product `CeilPortalsE2EE` is for an ether whose payloads pass through a relay, a server that forwards each payload to an address. It encrypts the frames between two sides, so that the relay cannot read, change or forge a frame. It encrypts with CryptoKit, and does not depend on `CeilPortals`.
@@ -409,6 +419,8 @@ if let frame = JsonPackager.unpack(text) { receive(frame) }
 
 A reply whose payload has no JSON form, such as a map whose keys are not strings, is packed as the error `failed`, with the message `the value has no JSON form`. Text that is a frame with a part that cannot be read, such as a `sync` that is not a number, still unpacks, so that the core applies the paradigm's rules to that part. If a payload is nested deeper than the [`maxDepth`](#the-limits) of the core, or holds a number too large for a 64-bit float, such as `1e999`, only its call fails, with `failed`, and the connection stays open. Text that is nested deeper than 1,024 levels is not a frame. Both functions are safe to call from any thread.
 
+An object with the key `v` is a [frame of another version](#frames-of-another-version), whatever the value of the key is. If its `from` and its `to` are ids, `unpack` returns a frame with these two ids, and converts nothing else in the object. Pass it to `receive` like any other frame.
+
 ## A space
 
 A space is the standard type that a name can be exposed with: organised data and functions. It has a schema, and its properties are read with `get`, written with `set` and called with `call`, each by path, a list of property names. Its reply to `@describe` includes `type: "space"`. The schema's shape and the rules of the four actions are in [the space README of the C library](https://github.com/ceil-portals/portals-c/blob/v0.2.0-beta.1/space/README.md).
@@ -552,7 +564,7 @@ swift test
 - the core's Swift API, with two cores in one program over an in-memory medium;
 - the ethers for programs: a program started by its name in `PATH`; another copy of this program, which this one starts, exposing over `StdioEther`, with its standard error forwarded; one more copy that only waits for its standard input to end; and one whose standard output is not read.
 
-It prints one line for each check and a final line with the count, and exits with 1 if a check fails. `swift test` runs the tests of the Swift API. They include tests of `SpaceRemote` and `openSpace` against a space that runs inside the test process, tests of `JsonPackager` against the paradigm's test cases, tests of `HttpEther` against a portal that runs inside the test process, so no request leaves the process, tests of the deepest payloads that fit in a frame, and the fuzz tests described below. The paradigm's test cases are read from `examples.txt` and `examples.json` in [the paradigm's repository](https://github.com/ceil-portals/portals-paradigm). The tests look for that repository in the folder named by the environment variable `PARADIGM`, or else in a folder named `portals-paradigm` next to this repository. If the file cannot be read, the test fails with a message that includes the path it tried. The tests use XCTest, which comes with Xcode but not with the Command Line Tools alone. If `swift` uses the Command Line Tools, `swift test` fails with `unable to resolve module dependency: 'XCTest'`; this command runs the tests with Xcode's tools instead:
+It prints one line for each check and a final line with the count, and exits with 1 if a check fails. `swift test` runs the tests of the Swift API. They include tests of `SpaceRemote` and `openSpace` against a space that runs inside the test process, tests of the core and of `JsonPackager` against the paradigm's test cases, tests of `HttpEther` against a portal that runs inside the test process, so no request leaves the process, tests of the deepest payloads that fit in a frame, and the fuzz tests described below. The paradigm's test cases are read from `examples.txt` and `examples.json` in [the paradigm's repository](https://github.com/ceil-portals/portals-paradigm). The tests look for that repository in the folder named by the environment variable `PARADIGM`, or else in a folder named `portals-paradigm` next to this repository. If the file cannot be read, the test fails with a message that includes the path it tried. The tests use XCTest, which comes with Xcode but not with the Command Line Tools alone. If `swift` uses the Command Line Tools, `swift test` fails with `unable to resolve module dependency: 'XCTest'`; this command runs the tests with Xcode's tools instead:
 
 ```sh
 DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift test
