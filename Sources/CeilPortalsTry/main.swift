@@ -2,12 +2,12 @@
 // SPDX-License-Identifier: MIT
 
 // A manual run, not a test: `CeilPortalsTry --run <name> <program> [argument ...]` starts a program that talks over
-// its standard input and output, enters a name it exposes, makes requests and prints one line for each. For an env,
+// its standard input and output, enters a name it exposes, makes requests and prints one line for each. For a space,
 // it reads, writes and calls the properties by path; for anything else, it calls each action that the host lists,
 // with no payload. `CeilPortalsTry <base> [name]` does the same over two named pipes, with a program that was
 // started first and reads <base>.in and writes <base>.out. If the name is not given, it is the last component of
 // <base>. `CeilPortalsTry --http <url> <name>` enters a name at a portal's address over HTTP, prints the reply to
-// `@describe` and, for an env, its schema and the result of `get` with an empty path, each as one line of JSON, and
+// `@describe` and, for a space, its schema and the result of `get` with an empty path, each as one line of JSON, and
 // closes the connection. If the environment variable PORTALS_TOKEN is set, its value is sent as the token. `--help`
 // or `-h` prints the usage.
 import CeilPortals
@@ -34,17 +34,17 @@ func json(_ value: Any?) -> String {
   return data.map { String(decoding: $0, as: UTF8.self) } ?? "\(value)"
 }
 
-/// Reads, writes and calls the properties of an env.
+/// Reads, writes and calls the properties of a space.
 ///
 /// - Returns: True if every reply was the expected one.
-@MainActor func tryEnv(_ env: HostSide) async -> Bool {
+@MainActor func trySpace(_ space: HostSide) async -> Bool {
   var fine = true
   /// Prints `said` and the result, or the error.
   ///
   /// - Parameter failing: The code that the call is expected to fail with.
   func ask(_ said: String, _ action: String, _ payload: Any?, failing: String? = nil) async -> Any? {
     do {
-      let value = try await env.call(action, payload)
+      let value = try await space.call(action, payload)
       print("\(said): \(json(value))")
       fine = fine && failing == nil
       return value
@@ -112,7 +112,7 @@ do {
     : http
     ? HttpEther(url: URL(string: words[2])!, token: { token }) as any PortalsEther
     : PipeEther(toProgram: base + ".in", fromProgram: base + ".out")
-  let host = try await portalsCore.enter(
+  let host = try await portalsCore.open(
     name, over: ether, actions: ["name": { _ in "try" }],
     onClose: { error in
       print(error)
@@ -121,7 +121,7 @@ do {
   let described = try await host.call("@describe")
   if http {
     print(json(described))
-    if (described as? [String: Any])?["type"] as? String == "env" {
+    if (described as? [String: Any])?["type"] as? String == "space" {
       print(json(try await host.call("schema")))
       print(json(try await host.call("get", [String]())))
     }
@@ -130,10 +130,10 @@ do {
   }
   print("@describe: \(json(described))")
   var fine = true
-  if (described as? [String: Any])?["type"] as? String == "env" {
-    fine = await tryEnv(host)
+  if (described as? [String: Any])?["type"] as? String == "space" {
+    fine = await trySpace(host)
   } else {
-    // Each action that the host lists, by name. A host in Swift lists none.
+    // Each action that the host lists, by name.
     let actions = (described as? [String: Any])?["actions"] as? [String: Any] ?? [:]
     for action in actions.keys.sorted() {
       do {

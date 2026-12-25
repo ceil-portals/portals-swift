@@ -10,8 +10,8 @@
 //     the frames that result. Bytes are in hex.
 //   - The core: two cores in this program over an in-memory medium.
 //   - The programs, in `Programs.swift`: a program found in PATH; another copy of this program, which this one
-//     starts, exposing over `StdioEther`, with its standard error forwarded; and one more copy that only waits for
-//     its standard input to end.
+//     starts, exposing over `StdioEther`, with its standard error forwarded; one more copy that only waits for
+//     its standard input to end; and one whose standard output is not read.
 import CeilPortals
 import CeilPortalsBle
 import Foundation
@@ -19,6 +19,7 @@ import Foundation
 // The copy of this program that a check starts does nothing else: its standard output carries frames.
 if CommandLine.arguments.contains(startedCopy) { await runAsStartedCopy() }
 if CommandLine.arguments.contains(idleCopy) { await runAsIdleCopy() }
+if CommandLine.arguments.contains(unreadCopy) { await runAsUnreadCopy() }
 
 /// This package's folder: main.swift → CeilPortalsChecks → Sources → the package.
 let package = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
@@ -112,9 +113,9 @@ func json(_ value: Any?) -> String {
         "ask": { _, visitor in try await visitor.call("name") },
       ],
       onOpen: { came.append($0.who) })
-    let sensor = try await away.enter("sensor", over: medium.ether(who: "alice"), actions: ["name": { _ in "alice's phone" }])
+    let sensor = try await away.open("sensor", over: medium.ether(who: "alice"), actions: ["name": { _ in "alice's phone" }])
     let sample: [String: Any] = ["a": 1, "b": [true, NSNull(), -3, 1.5], "c": "héllo ✓"]
-    check("enter: let in by everyone", sensor.name, "sensor")
+    check("open: let in by everyone", sensor.name, "sensor")
     check("call: a reply", await outcome { try await sensor.call("read") }, #"{"celsius":21}"#)
     check(
       "call: a payload, and its value", await outcome { try await sensor.call("echo", sample) },
@@ -124,11 +125,11 @@ func json(_ value: Any?) -> String {
     check("call: the host calls the visitor back", await outcome { try await sensor.call("ask") }, #""alice's phone""#)
     check(
       "@describe: with no type", await outcome { try await sensor.call("@describe") },
-      #"{"actions":{},"description":"a sensor","id":"sensor"}"#)
+      #"{"actions":{"ask":{},"echo":{},"read":{},"rename":{}},"description":"a sensor","id":"sensor"}"#)
     check("onOpen: who came in", came.joined(separator: ", "), "alice")
     sensor.close()
   } catch {
-    check("enter: let in by everyone", "\(error)", "let in")
+    check("open: let in by everyone", "\(error)", "let in")
   }
   home.unexpose("sensor")
 }
@@ -143,7 +144,7 @@ func json(_ value: Any?) -> String {
   mine["name"] = { _ in "alice's phone" }
   do {
     try home.expose("sensor", over: medium, allow: .everyone, actions: actions)
-    let sensor = try await away.enter("sensor", over: medium.ether(who: "alice"), actions: mine)
+    let sensor = try await away.open("sensor", over: medium.ether(who: "alice"), actions: mine)
     check(
       "tables: an action set by name calls back one the visitor set by name",
       await outcome { try await sensor.call("ask") }, #""alice's phone""#)
@@ -161,8 +162,8 @@ func json(_ value: Any?) -> String {
   let medium = LocalMedium(), home = PortalsCore(), away = PortalsCore()
   try? home.expose("sensor", over: medium, actions: ["read": { _, _ in 21 }])
   var entered = "let in"
-  do { _ = try await away.enter("sensor", over: medium.ether(who: "alice")) } catch { entered = "\(error)" }
-  check("enter: denied where nothing says who gets in", entered, "denied")
+  do { _ = try await away.open("sensor", over: medium.ether(who: "alice")) } catch { entered = "\(error)" }
+  check("open: denied where nothing says who gets in", entered, "denied")
   home.unexpose("sensor")
 }
 
@@ -178,7 +179,7 @@ func json(_ value: Any?) -> String {
     },
     actions: ["read": { _, _ in 21 }, "rename": { _, _ in nil }])
   do {
-    let sensor = try await away.enter("sensor", over: medium.ether(who: "alice"))
+    let sensor = try await away.open("sensor", over: medium.ether(who: "alice"))
     check("allow: a call it lets through", await outcome { try await sensor.call("read") }, "21")
     check("allow: a call it does not", await outcome { try await sensor.call("rename") }, "denied")
     sensor.close()
@@ -186,7 +187,7 @@ func json(_ value: Any?) -> String {
     check("allow: alice is let in", "\(error)", "let in")
   }
   var entered = "let in"
-  do { _ = try await away.enter("sensor", over: medium.ether(who: "bob")) } catch { entered = "\(error)" }
+  do { _ = try await away.open("sensor", over: medium.ether(who: "bob")) } catch { entered = "\(error)" }
   check("allow: bob is not let in", entered, "denied")
   check(
     "allow: asked for every call, entering first", asked.joined(separator: ", "),
@@ -198,19 +199,49 @@ func json(_ value: Any?) -> String {
 @MainActor func describedWithAType() async {
   let medium = LocalMedium(), home = PortalsCore(), away = PortalsCore()
   try? home.expose(
-    "thermostat", over: medium, description: "a thermostat", type: "env", allow: .everyone,
+    "thermostat", over: medium, description: "a thermostat", type: "space", allow: .everyone,
     actions: ["get": { _, _ in ["celsius": 18] }])
   do {
-    let thermostat = try await away.enter("thermostat", over: medium.ether())
+    let thermostat = try await away.open("thermostat", over: medium.ether())
     check(
       "@describe: with a type", await outcome { try await thermostat.call("@describe") },
-      #"{"actions":{},"description":"a thermostat","id":"thermostat","type":"env"}"#)
+      #"{"actions":{},"description":"a thermostat","id":"thermostat","type":"space"}"#)
     check("call: an action of a name with a type", await outcome { try await thermostat.call("get", [String]()) }, #"{"celsius":18}"#)
     thermostat.close()
   } catch {
     check("@describe: with a type", "\(error)", "let in")
   }
   home.unexpose("thermostat")
+}
+
+/// What `@describe` returns for a visitor: what the visitor provided when it entered, with no id. The host calls it
+/// from its action `caller`, so the description returns to the visitor as the result of that call.
+@MainActor func describedVisitors() async {
+  let medium = LocalMedium(), home = PortalsCore(), away = PortalsCore()
+  try? home.expose(
+    "sensor", over: medium, allow: .everyone,
+    actions: ["caller": { _, visitor in try await visitor.call("@describe") }])
+  do {
+    let phone = try await away.open(
+      "sensor", over: medium.ether(), description: "alice's phone",
+      actions: ["ring": { _ in nil }, "vibrate": { _ in nil }])
+    let lamp = try await away.open(
+      "sensor", over: medium.ether(), description: "a lamp", type: "space", actions: ["get": { _ in 1 }])
+    let bare = try await away.open("sensor", over: medium.ether())
+    check(
+      "@describe of a visitor: with no type", await outcome { try await phone.call("caller") },
+      #"{"actions":{"ring":{},"vibrate":{}},"description":"alice's phone"}"#)
+    check(
+      "@describe of a visitor: with a type", await outcome { try await lamp.call("caller") },
+      #"{"actions":{},"description":"a lamp","type":"space"}"#)
+    check(
+      "@describe of a visitor: with no actions", await outcome { try await bare.call("caller") },
+      #"{"actions":{},"description":""}"#)
+    [phone, lamp, bare].forEach { $0.close() }
+  } catch {
+    check("@describe of a visitor: let in", "\(error)", "let in")
+  }
+  home.unexpose("sensor")
 }
 
 /// Four simultaneous calls whose replies are about 6,000 bytes each: a connection's queue holds two of them at a
@@ -229,7 +260,7 @@ func json(_ value: Any?) -> String {
       }
     ])
   do {
-    let sensor = try await away.enter("sensor", over: medium.ether())
+    let sensor = try await away.open("sensor", over: medium.ether())
     let calls = (1 ... 4).map { _ in Task { await outcome { try await sensor.call("read", timeout: .seconds(10)) } } }
     var came: [String] = []
     for call in calls {
@@ -251,13 +282,13 @@ func json(_ value: Any?) -> String {
   let medium = LocalMedium(), home = PortalsCore(), away = PortalsCore()
   var exposed = "exposed", entered = "let in"
   do { try home.expose("two words", over: medium) } catch { exposed = "\(error)" }
-  do { _ = try await away.enter("two words", over: medium.ether()) } catch { entered = "\(error)" }
+  do { _ = try await away.open("two words", over: medium.ether()) } catch { entered = "\(error)" }
   let refused = #"failed: "two words" is not a valid id: an id must be 1 to 36 visible ASCII characters (! to ~)"#
   check("expose: a name that is not an id", exposed, refused)
-  check("enter: a name that is not an id", entered, refused)
+  check("open: a name that is not an id", entered, refused)
 }
 
-/// One core exposes 4 names at the same time, and holds 16 connections at the same time, entered and hosted
+/// One core exposes 4 names at the same time, and holds 64 connections at the same time, entered and hosted
 /// together: one more is rejected, and the error states the limit.
 @MainActor func everyPlaceTaken() async {
   let medium = LocalMedium(), home = PortalsCore(), away = PortalsCore()
@@ -269,13 +300,13 @@ func json(_ value: Any?) -> String {
   var sides: [HostSide] = []
   do {
     let ether = medium.ether()
-    for _ in 1 ... 17 { sides.append(try await away.enter("a", over: ether)) }
+    for _ in 1 ... 65 { sides.append(try await away.open("a", over: ether)) }
   } catch {
     refused = "\(error)"
   }
   check(
-    "enter: a seventeenth connection of one core", "\(sides.count) let in, then \(refused)",
-    "16 let in, then failed: limit reached: a core can hold at most 16 connections")
+    "open: a 65th connection of one core", "\(sides.count) let in, then \(refused)",
+    "64 let in, then failed: limit reached: a core can hold at most 64 connections")
   sides.forEach { $0.close() }
   for name in names { home.unexpose(name) }
 }
@@ -288,13 +319,13 @@ func json(_ value: Any?) -> String {
     "sensor", over: medium, allow: .everyone, actions: ["read": { _, _ in 21 }],
     onClose: { visitor, why in gone.append("\(visitor.who) \(why)") })
   do {
-    let sensor = try await away.enter("sensor", over: medium.ether(who: "alice"))
+    let sensor = try await away.open("sensor", over: medium.ether(who: "alice"))
     sensor.close()
     check("close: a call after it", await outcome { try await sensor.call("read") }, "gone: left")
     await until { !gone.isEmpty }
     check("close: the host is told", gone.joined(separator: ", "), "alice gone: left")
     var told: [String] = []
-    let again = try await away.enter("sensor", over: medium.ether(who: "alice"), onClose: { told.append("\($0)") })
+    let again = try await away.open("sensor", over: medium.ether(who: "alice"), onClose: { told.append("\($0)") })
     home.unexpose("sensor")
     await until { !told.isEmpty }
     check("unexpose: the visitor is told", told.joined(separator: ", "), "gone: closed")
@@ -339,7 +370,7 @@ func json(_ value: Any?) -> String {
   var came = 0, told: [String] = []
   try? home.expose("sensor", over: medium, allow: .everyone, onOpen: { _ in came += 1 })
   do {
-    let sensor = try await away.enter(
+    let sensor = try await away.open(
       "sensor", over: OneFrameEther(medium.ether(who: "alice")), onClose: { told.append("\($0)") })
     home.unexpose("sensor")
     await until { !told.isEmpty }
@@ -358,6 +389,7 @@ await tablesInVariables()
 await nobodyUnlessSaid()
 await askedForEveryCall()
 await describedWithAType()
+await describedVisitors()
 await answersThatFindNoRoom()
 await namesAreIds()
 await everyPlaceTaken()
@@ -366,5 +398,6 @@ await takenBackBeforeTheVisitorCameIn()
 await foundInPath()
 await startedByAnother()
 await idleUntilInputEnds()
+await startedAndNotRead()
 print(wrong == 0 ? "PASS, \(checks) checks" : "FAIL, \(wrong) of \(checks) checks")
 exit(wrong == 0 ? 0 : 1)

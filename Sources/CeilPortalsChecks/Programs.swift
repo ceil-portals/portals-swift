@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: MIT
 
 // The tests of programs: a program this side starts is found in PATH; this program is started again as the
-// program of another, exposing over its own standard input and output, with its standard error forwarded; and
-// this program is started once more as a program that only waits for its standard input to end.
+// program of another, exposing over its own standard input and output, with its standard error forwarded; as a
+// program that only waits for its standard input to end; and as a program whose standard output is not read.
 import CeilPortals
 import Foundation
 
@@ -11,6 +11,8 @@ import Foundation
 let startedCopy = "--started-copy"
 /// The argument that makes this program the copy that `idleUntilInputEnds` starts.
 let idleCopy = "--idle-copy"
+/// The argument that makes this program the copy that `startedAndNotRead` starts.
+let unreadCopy = "--unread-copy"
 
 // What the started copy writes to its standard error, in order: a line it prints, a line it writes there itself,
 // and a line once its input has ended.
@@ -23,10 +25,10 @@ private let lastWords = "the started program's input ended"
   let core = PortalsCore(), nowhere = "ceil-portals-no-program-has-this-name"
   check(
     "ProgramEther: a program found in PATH, which ends at once",
-    await outcome { try await core.enter("greeter", over: ProgramEther(command: "true")) }, "gone: the other end closed")
+    await outcome { try await core.open("greeter", over: ProgramEther(command: "true")) }, "gone: the other end closed")
   check(
     "ProgramEther: a name no program in PATH has",
-    await outcome { try await core.enter("greeter", over: ProgramEther(command: nowhere)) },
+    await outcome { try await core.open("greeter", over: ProgramEther(command: nowhere)) },
     "failed: \(nowhere) could not be started: it is not in PATH")
 }
 
@@ -53,7 +55,7 @@ private let lastWords = "the started program's input ended"
   let core = PortalsCore()
   let greeting = await outcome {
     let copy = ProgramEther(command: Bundle.main.executablePath ?? "", arguments: [startedCopy])
-    let greeter = try await core.enter("greeter", over: copy, timeout: .seconds(5))
+    let greeter = try await core.open("greeter", over: copy, timeout: .seconds(5))
     defer { greeter.close() }
     return try await greeter.call("hello", timeout: .seconds(5))
   }
@@ -86,27 +88,60 @@ private let lastWords = "the started program's input ended"
   exit(0)
 }
 
+/// Starts this program again with an argument, and returns what the copy writes to its standard error until it exits.
+@MainActor private func standardErrorOfACopy(_ argument: String, input: Any, output: Any? = nil) async -> String {
+  let copy = Process(), errors = Pipe()
+  copy.executableURL = URL(fileURLWithPath: Bundle.main.executablePath ?? "")
+  copy.arguments = [argument]
+  copy.standardInput = input
+  if let output { copy.standardOutput = output }
+  copy.standardError = errors
+  do { try copy.run() } catch { return "\(error)" }
+  await until { !copy.isRunning }
+  guard !copy.isRunning else {
+    copy.terminate()
+    return "still running after five seconds"
+  }
+  let written = errors.fileHandleForReading.readDataToEndOfFile()
+  return String(decoding: written, as: UTF8.self).trimmingCharacters(in: .newlines)
+}
+
 /// This program, started again with a standard input that has already ended: the copy exposes and enters nothing,
 /// and only waits for its input to end.
 @MainActor func idleUntilInputEnds() async {
-  let copy = Process(), errors = Pipe()
-  copy.executableURL = URL(fileURLWithPath: Bundle.main.executablePath ?? "")
-  copy.arguments = [idleCopy]
-  copy.standardInput = FileHandle.nullDevice
-  copy.standardError = errors
-  do { try copy.run() } catch { return check("StdioEther: this program, started again", "\(error)", "started") }
-  await until { !copy.isRunning }
-  let ended = !copy.isRunning
-  if !ended { copy.terminate() }
-  let said = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
   check(
     "StdioEther: a program that exposed and entered nothing is told that its input ended",
-    ended ? said.trimmingCharacters(in: .newlines) : "still waiting after five seconds", lastWords)
+    await standardErrorOfACopy(idleCopy, input: FileHandle.nullDevice), lastWords)
 }
 
 /// This program as the copy that `idleUntilInputEnds` starts. It never returns.
 @MainActor func runAsIdleCopy() async -> Never {
   await StdioEther().ended()
   fputs(lastWords + "\n", stderr)
+  exit(0)
+}
+
+/// This program, started again: the copy exposes `greeter` over `StdioEther`. This side sends it 10,000 frames of a
+/// connection that it does not know, and reads none of its responses.
+@MainActor func startedAndNotRead() async {
+  let frames = Pipe(), input = frames.fileHandleForWriting
+  let frame = [0x85, 0, 0x61, 0x61, 0x67] + Array("greeter".utf8) + [1, 0x80]  // [0, "a", "greeter", 1, []]
+  _ = fcntl(input.fileDescriptor, F_SETNOSIGPIPE, 1)  // the copy exits before it has read all of them
+  Thread {
+    for _ in 1 ... 10_000 { try? input.write(contentsOf: [0, UInt8(frame.count)] + frame) }
+  }.start()
+  check(
+    "StdioEther: the ether of a program whose standard output is not read ends with that reason",
+    await standardErrorOfACopy(unreadCopy, input: frames, output: Pipe()), "gone: the other end does not read")
+}
+
+/// This program as the copy that `startedAndNotRead` starts: when its ether has ended, it writes the reason to its
+/// standard error. It never returns.
+@MainActor func runAsUnreadCopy() async -> Never {
+  let core = PortalsCore(), parent = StdioEther()
+  try? core.expose("greeter", over: parent, allow: .everyone)
+  await parent.ended()
+  let reason = await outcome { try await core.open("greeter", over: parent) }
+  fputs(reason + "\n", stderr)
   exit(0)
 }
